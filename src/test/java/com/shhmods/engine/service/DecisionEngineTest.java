@@ -1,4 +1,4 @@
-package com.shhmods.engine;
+package com.shhmods.engine.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.shhmods.engine.dto.ContentRequest;
@@ -32,13 +32,17 @@ public class DecisionEngineTest {
     @Mock
     private com.shhmods.engine.trust.TrustCalculatorService trustCalculatorService;
 
+    @Mock
+    private com.shhmods.engine.coordination.CoordinationEngine coordinationEngine;
+
     private DecisionEngine decisionEngine;
     private ObjectMapper objectMapper;
 
     @BeforeEach
     void setUp() {
         objectMapper = new ObjectMapper();
-        decisionEngine = new DecisionEngine(jdbcTemplate, objectMapper, new com.shhmods.engine.service.TextNormalizationService(), trustCalculatorService);
+        decisionEngine = new DecisionEngine(jdbcTemplate, objectMapper,
+            new com.shhmods.engine.service.TextNormalizationService(), trustCalculatorService, coordinationEngine);
     }
 
     private void mockCleanBase() {
@@ -51,6 +55,8 @@ public class DecisionEngineTest {
             java.time.Instant.now(), java.time.Instant.now()
         );
         lenient().when(trustCalculatorService.getProfile(anyLong(), anyString())).thenReturn(cleanProfile);
+        lenient().when(coordinationEngine.getScore(anyLong(), anyString()))
+            .thenReturn(com.shhmods.engine.coordination.CoordinationScore.safeDefault(0L));
         lenient().when(jdbcTemplate.queryForObject(contains("burst_limit"), eq(Integer.class), any(String.class))).thenReturn(5);
         lenient().when(jdbcTemplate.queryForObject(contains("content_clusters"), eq(Integer.class), eq(1L), eq(1L))).thenReturn(0);
         lenient().when(jdbcTemplate.queryForObject(contains("account_created_at"), eq(Double.class), any(Long.class))).thenReturn(50.0);
@@ -248,4 +254,56 @@ public class DecisionEngineTest {
         assertEquals(25.0, result.getPenalty());
         assertTrue(result.getReason().contains("threat"));
     }
+
+    @Test
+    void testReviewOnElevatedCoordinationRisk() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("Normal looking comment in a targeted wave");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+
+        // CoordinationEngine detects active campaign cluster
+        com.shhmods.engine.coordination.CoordinationScore elevatedScore =
+            com.shhmods.engine.coordination.CoordinationScore.of(
+                0.82, true, 45L, 3L, java.time.Instant.now(), "inc-101", "SUSPECTED_COORDINATED_HARASSMENT"
+            );
+        when(coordinationEngine.getScore(eq(1L), eq("tenant1"))).thenReturn(elevatedScore);
+
+        DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_coord", false);
+
+        assertEquals(ModerationDecision.REVIEW, result.getDecision());
+        assertTrue(result.getReason().contains("Multi-signal coordination detected"));
+        assertEquals("COORDINATION", result.getCompartment());
+        assertEquals(25.0, result.getPenalty());
+    }
+
+    @Test
+    void testSignalSnapshotCompleteness() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("Check out https://example.com");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
+
+        DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_snap", false);
+
+        Map<String, Object> signals = result.getSignals();
+        assertEquals("toxic-bert-v1.0", signals.get("model_version"));
+        assertEquals("bert-base-uncased", signals.get("tokenizer_version"));
+        assertEquals("check out https://example.com", signals.get("normalized_text"));
+        assertTrue(signals.containsKey("normalized_length"));
+        assertTrue(signals.containsKey("coord_risk_score"));
+        assertTrue(signals.containsKey("coord_in_cluster"));
+        assertTrue(signals.containsKey("coord_freshness_seconds"));
+        assertTrue(signals.containsKey("coord_snapshot_version"));
+        assertTrue(signals.containsKey("burst_1m"));
+        assertTrue(signals.containsKey("spam_trust"));
+    }
 }
+

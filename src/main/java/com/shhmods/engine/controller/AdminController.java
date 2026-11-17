@@ -1,5 +1,9 @@
 package com.shhmods.engine.controller;
 
+import com.shhmods.engine.coordination.CoordinationEngine;
+import com.shhmods.engine.simulation.PolicyConfig;
+import com.shhmods.engine.simulation.PolicySimulationService;
+import com.shhmods.engine.simulation.SimulationResult;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -23,15 +27,21 @@ public class AdminController {
     private final ObjectMapper objectMapper;
     private final com.shhmods.engine.ml.OnnxClassifierService onnxClassifierService;
     private final com.shhmods.engine.service.ContentService contentService;
+    private final PolicySimulationService policySimulationService;
+    private final CoordinationEngine coordinationEngine;
 
-    public AdminController(JdbcTemplate jdbcTemplate, 
-                           ObjectMapper objectMapper, 
+    public AdminController(JdbcTemplate jdbcTemplate,
+                           ObjectMapper objectMapper,
                            com.shhmods.engine.ml.OnnxClassifierService onnxClassifierService,
-                           com.shhmods.engine.service.ContentService contentService) {
+                           com.shhmods.engine.service.ContentService contentService,
+                           PolicySimulationService policySimulationService,
+                           CoordinationEngine coordinationEngine) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
         this.onnxClassifierService = onnxClassifierService;
         this.contentService = contentService;
+        this.policySimulationService = policySimulationService;
+        this.coordinationEngine = coordinationEngine;
     }
 
     @PostMapping("/classify")
@@ -120,6 +130,121 @@ public class AdminController {
             return ResponseEntity.ok(Map.of("status", "SUCCESS", "message", "Content successfully redacted", "contentId", id));
         }
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("status", "ERROR", "message", "Content not found"));
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════════
+    // Phase 4: Counterfactual Policy Simulation
+    // ══════════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Runs a deterministic counterfactual simulation of a candidate policy against
+     * historical signal snapshots.
+     *
+     * <p>Request body: a {@link PolicyConfig} JSON object.</p>
+     * <p>Query params:</p>
+     * <ul>
+     *   <li>{@code tenant_id} — defaults to GLOBAL</li>
+     *   <li>{@code timeframe} — one of LAST_1_HOUR, LAST_24_HOURS (default), LAST_7_DAYS, LAST_30_DAYS</li>
+     * </ul>
+     *
+     * <p>This endpoint is <em>read-only</em> with respect to the enforcement ledger.
+     * No trust updates, decisions, or content rows are written.</p>
+     */
+    @PostMapping("/policy/simulate")
+    public ResponseEntity<?> simulatePolicy(
+            @RequestBody PolicyConfig candidatePolicy,
+            @RequestParam(value = "tenant_id", defaultValue = "GLOBAL") String tenantId,
+            @RequestParam(value = "timeframe", defaultValue = "LAST_24_HOURS") String timeframe) {
+        SimulationResult result = policySimulationService.simulate(tenantId, candidatePolicy, timeframe);
+        if (!result.isHasResults() && result.getErrorMessage() != null) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(Map.of("status", "ERROR", "message", result.getErrorMessage()));
+        }
+        return ResponseEntity.ok(result);
+    }
+
+    /**
+     * Returns the most recent policy simulation runs for a tenant.
+     */
+    @GetMapping("/policy/simulation-history")
+    public List<Map<String, Object>> getSimulationHistory(
+            @RequestParam(value = "tenant_id", defaultValue = "GLOBAL") String tenantId) {
+        return jdbcTemplate.queryForList("""
+            SELECT run_id::text, timeframe_label, events_replayed, decisions_changed,
+                   estimated_fp_reduction, queue_workload_delta, duration_ms, created_at
+            FROM policy_simulation_run
+            WHERE tenant_id = ?
+            ORDER BY created_at DESC
+            LIMIT 20
+            """, tenantId);
+    }
+
+    // ══════════════════════════════════════════════════════════════════════════════
+    // Phase 3: Coordination Incidents API
+    // ══════════════════════════════════════════════════════════════════════════════
+
+    /**
+     * Returns active (non-expired) coordination incidents for a tenant.
+     * Excludes false-positive candidates by default.
+     */
+    @GetMapping("/coordination/incidents")
+    public List<Map<String, Object>> getCoordinationIncidents(
+            @RequestParam(value = "tenant_id", defaultValue = "GLOBAL") String tenantId,
+            @RequestParam(value = "include_fp_candidates", defaultValue = "false") boolean includeFpCandidates) {
+        String sql = includeFpCandidates
+            ? """
+                SELECT incident_id::text, burst_window_seconds, distinct_actors, target_user_id,
+                       target_concentration, max_semantic_similarity, cohort_overlap_ratio,
+                       inferred_risk_label, composite_score, recommended_action,
+                       actor_sample, is_false_positive_candidate, detected_at, expires_at
+                FROM coordination_incident
+                WHERE tenant_id = ? AND expires_at > NOW()
+                ORDER BY composite_score DESC, detected_at DESC
+                LIMIT 100
+                """
+            : """
+                SELECT incident_id::text, burst_window_seconds, distinct_actors, target_user_id,
+                       target_concentration, max_semantic_similarity, cohort_overlap_ratio,
+                       inferred_risk_label, composite_score, recommended_action,
+                       actor_sample, is_false_positive_candidate, detected_at, expires_at
+                FROM coordination_incident
+                WHERE tenant_id = ? AND expires_at > NOW()
+                  AND is_false_positive_candidate = FALSE
+                ORDER BY composite_score DESC, detected_at DESC
+                LIMIT 100
+                """;
+        return jdbcTemplate.queryForList(sql, tenantId);
+    }
+
+    /**
+     * Returns the pairwise coordination edge graph for the admin UI.
+     * Edges with {@code composite_weight > 0.3} are considered significant.
+     */
+    @GetMapping("/coordination/edges")
+    public List<Map<String, Object>> getCoordinationEdges(
+            @RequestParam(value = "tenant_id", defaultValue = "GLOBAL") String tenantId,
+            @RequestParam(value = "min_weight", defaultValue = "0.3") double minWeight) {
+        return jdbcTemplate.queryForList("""
+            SELECT edge_id::text, actor_a, actor_b,
+                   temporal_signal, semantic_signal, target_signal, cohort_signal,
+                   composite_weight, last_signal_at
+            FROM coordination_edge
+            WHERE tenant_id = ? AND composite_weight >= ?
+            ORDER BY composite_weight DESC
+            LIMIT 200
+            """, tenantId, minWeight);
+    }
+
+    /**
+     * Triggers an immediate (synchronous) coordination analysis run.
+     * Useful for testing or manual refresh outside the scheduled window.
+     */
+    @PostMapping("/coordination/analyse")
+    public ResponseEntity<?> triggerCoordinationAnalysis(
+            @RequestParam(value = "tenant_id", defaultValue = "GLOBAL") String tenantId) {
+        coordinationEngine.runAnalysis();
+        return ResponseEntity.ok(Map.of("status", "SUCCESS",
+            "message", "Coordination analysis triggered"));
     }
 
     @PostMapping("/policy")

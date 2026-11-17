@@ -2,6 +2,8 @@ package com.shhmods.engine.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.shhmods.engine.coordination.CoordinationEngine;
+import com.shhmods.engine.coordination.CoordinationScore;
 import com.shhmods.engine.dto.ContentRequest;
 import com.shhmods.engine.dto.DecisionResult;
 import com.shhmods.engine.dto.ModerationDecision;
@@ -23,17 +25,29 @@ public class DecisionEngine {
     private final ObjectMapper objectMapper;
     private final TextNormalizationService normalizer;
     private final TrustCalculatorService trustCalculatorService;
+    private final CoordinationEngine coordinationEngine;
 
-    public DecisionEngine(JdbcTemplate jdbcTemplate, 
-                          ObjectMapper objectMapper, 
+    public DecisionEngine(JdbcTemplate jdbcTemplate,
+                          ObjectMapper objectMapper,
                           TextNormalizationService normalizer,
-                          TrustCalculatorService trustCalculatorService) {
+                          TrustCalculatorService trustCalculatorService,
+                          CoordinationEngine coordinationEngine) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
         this.normalizer = normalizer;
         this.trustCalculatorService = trustCalculatorService;
+        this.coordinationEngine = coordinationEngine;
     }
 
+    /** Backward-compatible 4-arg constructor for tests that do not need coordination. */
+    public DecisionEngine(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper,
+                          TextNormalizationService normalizer,
+                          TrustCalculatorService trustCalculatorService) {
+        this(jdbcTemplate, objectMapper, normalizer, trustCalculatorService,
+             new CoordinationEngine(jdbcTemplate, objectMapper));
+    }
+
+    /** Backward-compatible 3-arg constructor for tests. */
     public DecisionEngine(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper, TextNormalizationService normalizer) {
         this(jdbcTemplate, objectMapper, normalizer, new TrustCalculatorService(jdbcTemplate));
     }
@@ -81,6 +95,8 @@ public class DecisionEngine {
         Map<String, Object> signals = new HashMap<>();
         boolean isToxic = toxicity != null && toxicity.isToxic();
         signals.put("onnx_toxic", isToxic);
+        signals.put("model_version", "toxic-bert-v1.0");
+        signals.put("tokenizer_version", "bert-base-uncased");
         if (toxicity != null) {
             signals.put("onnx_toxicity_score", toxicity.toxicityScore());
             signals.put("onnx_categories", toxicity.categoryScores());
@@ -122,6 +138,7 @@ public class DecisionEngine {
         }
 
         String normalizedText = normalizer.normalize(request.getContentText());
+        signals.put("normalized_text", normalizedText);
         signals.put("normalized_length", normalizedText.length());
 
         String burstSql = "SELECT COUNT(*) FROM content WHERE user_id = ? AND created_at > NOW() - INTERVAL '1 minute'";
@@ -153,18 +170,38 @@ public class DecisionEngine {
             }
         }
 
-        String clusterSql = "SELECT MAX(shared_hashes) FROM content_clusters WHERE poster_a = ? OR poster_b = ?";
-        Integer maxSharedHashes = null;
-        try {
-            maxSharedHashes = jdbcTemplate.queryForObject(clusterSql, Integer.class, userId, userId);
-        } catch (Exception e) {}
-        
-        maxSharedHashes = (maxSharedHashes == null) ? 0 : maxSharedHashes;
-        signals.put("coordination_score", maxSharedHashes);
+        // ── Phase 3: Multi-signal coordination risk (async pre-computed) ─────────────
+        CoordinationScore coordScore = coordinationEngine.getScore(userId, request.getTenantId());
+        signals.put("coord_risk_score",        coordScore.getRiskScore());
+        signals.put("coord_in_cluster",         coordScore.isInActiveCluster());
+        signals.put("coord_freshness_seconds",  coordScore.getFreshnessSeconds());
+        signals.put("coord_snapshot_version",   coordScore.getSnapshotVersion());
+        signals.put("coord_is_fallback",         coordScore.isDefaultFallback());
+        if (coordScore.getActiveIncidentId() != null) {
+            signals.put("coord_incident_id",    coordScore.getActiveIncidentId());
+            signals.put("coord_risk_label",     coordScore.getRiskLabel());
+        }
 
-        if (maxSharedHashes >= 2 || profile.hasCoordinationRisk()) {
+        // Legacy hash-cluster check (still valuable for exact-match rings)
+        Integer maxSharedHashes = 0;
+        try {
+            maxSharedHashes = jdbcTemplate.queryForObject(
+                "SELECT MAX(shared_hashes) FROM content_clusters WHERE poster_a = ? OR poster_b = ?",
+                Integer.class, userId, userId);
+            maxSharedHashes = maxSharedHashes == null ? 0 : maxSharedHashes;
+        } catch (Exception ignored) {}
+        signals.put("coordination_hash_cluster", maxSharedHashes);
+
+        boolean hasCoordinationRisk = coordScore.isElevatedRisk()
+            || maxSharedHashes >= 2
+            || profile.hasCoordinationRisk();
+
+        if (hasCoordinationRisk) {
             if (!canBypass("COORDINATION", policies, spamTrust, accountAgeDays)) {
-                return new DecisionResult(ModerationDecision.REVIEW, "Coordinated posting behavior detected", signals, 1, normalizedText)
+                String coordReason = coordScore.isInActiveCluster()
+                    ? "Multi-signal coordination detected: " + coordScore.getRiskLabel()
+                    : "Coordinated posting behavior detected";
+                return new DecisionResult(ModerationDecision.REVIEW, coordReason, signals, 1, normalizedText)
                     .withTrustPenalty("COORDINATION", 25.0, 0.0000005);
             }
         }

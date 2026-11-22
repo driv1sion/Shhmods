@@ -1,8 +1,8 @@
-# Multi-Signal Coordination Detection Engine (Phase 3)
+# Multi-Signal Coordination Detection Engine
 
 One of the hardest challenges in content moderation is defending against **adversarial coordination**—such as botnets using rotating proxies and account switching, or coordinated swarms deploying paraphrased messages that intentionally evade exact-match hash deduplication.
 
-Shhmods 2.0 addresses this with an **Asynchronous Multi-Signal Coordination Graph Engine** (`CoordinationEngine`).
+Shhmods addresses this with an **Asynchronous Multi-Signal Coordination Graph Engine** (`CoordinationEngine`).
 
 ---
 

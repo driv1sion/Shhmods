@@ -70,12 +70,17 @@ public class CoordinationEngine {
 
     // ─────────────────────────────────────────────────────────────────────────────
 
+    private final java.util.concurrent.atomic.AtomicLong lastAnalysisEpoch = new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
 
     public CoordinationEngine(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
+    }
+
+    public long getLastAnalysisEpoch() {
+        return lastAnalysisEpoch.get();
     }
 
     // ══════════════════════════════════════════════════════════════════════════════
@@ -177,6 +182,7 @@ public class CoordinationEngine {
                 logger.error("CoordinationEngine: analysis failed for tenant {}", tenantId, e);
             }
         }
+        lastAnalysisEpoch.set(System.currentTimeMillis());
         logger.info("CoordinationEngine: analysis complete — {} incident(s) recorded", totalIncidents);
     }
 

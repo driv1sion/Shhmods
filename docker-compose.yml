@@ -37,6 +37,12 @@ services:
     depends_on:
       shhmods-db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 25s
 
   shhmods-frontend:
     build:
@@ -46,7 +52,8 @@ services:
     ports:
       - "80:80"
     depends_on:
-      - shhmods-backend
+      shhmods-backend:
+        condition: service_healthy
 
 volumes:
   pgdata:

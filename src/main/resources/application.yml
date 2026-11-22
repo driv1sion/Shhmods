@@ -9,3 +9,26 @@ spring:
     placeholders:
       app_user_password: ${APP_USER_PASSWORD:app_password}
       admin_password: ${ADMIN_PASSWORD:admin_password}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: always
+      probes:
+        enabled: true
+  health:
+    livenessstate:
+      enabled: true
+    readinessstate:
+      enabled: true
+
+info:
+  app:
+    name: Shhmods Moderation Engine
+    version: 1.0.0
+    description: High-throughput, explainable, anti-coordination moderation system
+

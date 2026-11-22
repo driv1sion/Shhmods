@@ -44,6 +44,9 @@ public class AdminControllerTest {
     @Mock
     private CoordinationEngine coordinationEngine;
 
+    @Mock
+    private com.shhmods.engine.appeal.AppealService appealService;
+
     private ObjectMapper objectMapper;
     private AdminController adminController;
 
@@ -51,7 +54,7 @@ public class AdminControllerTest {
     void setUp() {
         objectMapper = new ObjectMapper();
         adminController = new AdminController(jdbcTemplate, objectMapper, onnxClassifierService,
-            contentService, policySimulationService, coordinationEngine);
+            contentService, policySimulationService, coordinationEngine, appealService);
     }
 
     @Test
@@ -112,7 +115,7 @@ public class AdminControllerTest {
         assertEquals(HttpStatus.NOT_FOUND, response.getStatusCode());
     }
 
-    // ── Phase 4: Simulation tests ─────────────────────────────────────────────────
+    // ── Simulation Tests ─────────────────────────────────────────────────────────
 
     @Test
     void testSimulatePolicy_ReturnsSimulationResult() {
@@ -151,7 +154,7 @@ public class AdminControllerTest {
         assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, response.getStatusCode());
     }
 
-    // ── Phase 3: Coordination incident tests ──────────────────────────────────────
+    // ── Coordination Incident Tests ──────────────────────────────────────────────
 
     @Test
     void testGetCoordinationIncidents_QuerysView() {
@@ -214,6 +217,79 @@ public class AdminControllerTest {
 
         assertEquals(HttpStatus.OK, response.getStatusCode());
         verify(coordinationEngine).runAnalysis();
+    }
+
+    // ── Appeals Endpoints Tests ──────────────────────────────────────────────────
+
+    @Test
+    void testGetAppeals_ReturnsQueueFromService() {
+        com.shhmods.engine.appeal.AppealDetailDto dto = new com.shhmods.engine.appeal.AppealDetailDto();
+        dto.setAppealId(java.util.UUID.randomUUID());
+        dto.setTenantId("tenant1");
+        dto.setUsername("user_bob");
+
+        when(appealService.getAppeals("tenant1", "PENDING", 50, 0)).thenReturn(List.of(dto));
+
+        List<com.shhmods.engine.appeal.AppealDetailDto> result = adminController.getAppeals("tenant1", "PENDING", 50, 0);
+
+        assertNotNull(result);
+        assertEquals(1, result.size());
+        assertEquals("user_bob", result.get(0).getUsername());
+        verify(appealService).getAppeals("tenant1", "PENDING", 50, 0);
+    }
+
+    @Test
+    void testResolveAppeal_Overturn_Returns200Ok() {
+        java.util.UUID appealId = java.util.UUID.randomUUID();
+        com.shhmods.engine.appeal.AppealResolutionRequest req =
+            new com.shhmods.engine.appeal.AppealResolutionRequest("OVERTURN", "Benign context confirmed", "moderator_dan");
+
+        com.shhmods.engine.appeal.AppealResponse mockResp = new com.shhmods.engine.appeal.AppealResponse();
+        mockResp.setAppealId(appealId);
+        mockResp.setStatus("APPROVED");
+        mockResp.setResolutionAction("OVERTURN");
+
+        when(appealService.resolveAppeal(appealId, req)).thenReturn(mockResp);
+
+        ResponseEntity<?> response = adminController.resolveAppeal(appealId, req);
+
+        assertEquals(HttpStatus.OK, response.getStatusCode());
+        assertSame(mockResp, response.getBody());
+        verify(appealService).resolveAppeal(appealId, req);
+    }
+
+    @Test
+    void testResolveAppeal_NotFound_Returns404NotFound() {
+        java.util.UUID appealId = java.util.UUID.randomUUID();
+        com.shhmods.engine.appeal.AppealResolutionRequest req =
+            new com.shhmods.engine.appeal.AppealResolutionRequest("UPHOLD", "Violation verified", "moderator_dan");
+
+        when(appealService.resolveAppeal(appealId, req))
+            .thenThrow(new IllegalArgumentException("Appeal not found with ID: " + appealId));
+
+        ResponseEntity<?> response = adminController.resolveAppeal(appealId, req);
+
+        assertEquals(HttpStatus.NOT_FOUND, response.getStatusCode());
+        assertTrue(response.getBody() instanceof Map);
+        Map<?, ?> body = (Map<?, ?>) response.getBody();
+        assertEquals("ERROR", body.get("status"));
+    }
+
+    @Test
+    void testResolveAppeal_Conflict_Returns409Conflict() {
+        java.util.UUID appealId = java.util.UUID.randomUUID();
+        com.shhmods.engine.appeal.AppealResolutionRequest req =
+            new com.shhmods.engine.appeal.AppealResolutionRequest("UPHOLD", "Already resolved", "moderator_dan");
+
+        when(appealService.resolveAppeal(appealId, req))
+            .thenThrow(new IllegalStateException("Appeal already resolved"));
+
+        ResponseEntity<?> response = adminController.resolveAppeal(appealId, req);
+
+        assertEquals(HttpStatus.CONFLICT, response.getStatusCode());
+        assertTrue(response.getBody() instanceof Map);
+        Map<?, ?> body = (Map<?, ?>) response.getBody();
+        assertEquals("ERROR", body.get("status"));
     }
 }
 

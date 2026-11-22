@@ -58,7 +58,6 @@ public class DecisionEngineTest {
         lenient().when(coordinationEngine.getScore(anyLong(), anyString()))
             .thenReturn(com.shhmods.engine.coordination.CoordinationScore.safeDefault(0L));
         lenient().when(jdbcTemplate.queryForObject(contains("burst_limit"), eq(Integer.class), any(String.class))).thenReturn(5);
-        lenient().when(jdbcTemplate.queryForObject(contains("content_clusters"), eq(Integer.class), eq(1L), eq(1L))).thenReturn(0);
         lenient().when(jdbcTemplate.queryForObject(contains("account_created_at"), eq(Double.class), any(Long.class))).thenReturn(50.0);
         lenient().when(jdbcTemplate.queryForList(contains("tenant_policy"), any(String.class))).thenReturn(Collections.emptyList());
     }
@@ -146,13 +145,17 @@ public class DecisionEngineTest {
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), eq("hash_coord"))).thenReturn(0);
         
-        // Coordination detected
-        when(jdbcTemplate.queryForObject(contains("content_clusters"), eq(Integer.class), eq(1L), eq(1L))).thenReturn(3);
+        // Coordination detected via CoordinationEngine
+        com.shhmods.engine.coordination.CoordinationScore coordScore =
+            com.shhmods.engine.coordination.CoordinationScore.of(
+                0.85, true, 30L, 2L, java.time.Instant.now(), "inc-coord-1", "SUSPECTED_COORDINATION"
+            );
+        when(coordinationEngine.getScore(eq(1L), eq("tenant1"))).thenReturn(coordScore);
 
         DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_coord", false);
 
         assertEquals(ModerationDecision.REVIEW, result.getDecision());
-        assertEquals("Coordinated posting behavior detected", result.getReason());
+        assertTrue(result.getReason().contains("Multi-signal coordination detected"));
     }
 
     @Test
@@ -304,6 +307,126 @@ public class DecisionEngineTest {
         assertTrue(signals.containsKey("coord_snapshot_version"));
         assertTrue(signals.containsKey("burst_1m"));
         assertTrue(signals.containsKey("spam_trust"));
+    }
+
+    // ── Calibrated Hierarchy & Model Abstention Tests ────────────────────────────
+
+    @Test
+    void testModelAbstentionOnAmbiguousToxicityScore() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("This is a questionable statement");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
+
+        // Ambiguous toxicity score in band [0.50, 0.80) with non-severe category
+        com.shhmods.engine.ml.ToxicityResult ambiguousToxicity = new com.shhmods.engine.ml.ToxicityResult(
+            true, 0.65, Map.of("toxic", 0.65), List.of("toxic"), 12L
+        );
+
+        DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_ambig", ambiguousToxicity);
+
+        assertEquals(ModerationDecision.REVIEW, result.getDecision());
+        assertEquals(Boolean.TRUE, result.getSignals().get("model_abstained"));
+        assertTrue(((String) result.getSignals().get("abstention_reason")).contains("ambiguous band"));
+        assertEquals(5.0, result.getPenalty());
+    }
+
+    @Test
+    void testEscalateOnSevereThreatWithElevatedCoordinationRisk() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("I will hunt you down");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+
+        // Elevated coordination risk
+        com.shhmods.engine.coordination.CoordinationScore elevatedScore =
+            com.shhmods.engine.coordination.CoordinationScore.of(
+                0.90, true, 50L, 5L, java.time.Instant.now(), "inc-99", "COORDINATED_THREAT_CAMPAIGN"
+            );
+        when(coordinationEngine.getScore(eq(1L), eq("tenant1"))).thenReturn(elevatedScore);
+
+        com.shhmods.engine.ml.ToxicityResult threatResult = new com.shhmods.engine.ml.ToxicityResult(
+            true, 0.95, Map.of("threat", 0.95), List.of("threat"), 15L
+        );
+
+        DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_threat_coord", threatResult);
+
+        assertEquals(ModerationDecision.ESCALATE, result.getDecision());
+        assertEquals("HARASSMENT", result.getCompartment());
+        assertEquals(30.0, result.getPenalty());
+    }
+
+    @Test
+    void testTemporaryHideForModerateToxicityOnOrdinaryUser() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("You are an idiot");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
+
+        // Ordinary user (not an established positive contributor, but not low-standing repeat harasser)
+        com.shhmods.engine.trust.UserTrustProfile ordinaryUser = new com.shhmods.engine.trust.UserTrustProfile(
+            1L, "tenant1",
+            new com.shhmods.engine.trust.TrustDimension("SPAM", 5.0, 1.0),
+            new com.shhmods.engine.trust.TrustDimension("HARASSMENT", 5.0, 2.0),
+            new com.shhmods.engine.trust.TrustDimension("COORDINATION", 5.0, 0.0),
+            new com.shhmods.engine.trust.TrustDimension("GENERAL_ABUSE", 5.0, 0.0),
+            java.time.Instant.now(), java.time.Instant.now()
+        );
+        when(trustCalculatorService.getProfile(eq(1L), anyString())).thenReturn(ordinaryUser);
+
+        // Definite toxicity >= 0.80 without severe categories
+        com.shhmods.engine.ml.ToxicityResult toxicResult = new com.shhmods.engine.ml.ToxicityResult(
+            true, 0.85, Map.of("toxic", 0.85), List.of("toxic"), 10L
+        );
+
+        DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_temp_hide", toxicResult);
+
+        assertEquals(ModerationDecision.TEMPORARY_HIDE, result.getDecision());
+        assertEquals(Boolean.TRUE, result.getSignals().get("appeal_prompt_eligible"));
+        assertEquals(10.0, result.getPenalty());
+    }
+
+    @Test
+    void testAllowWithMonitoringForProvisionalNewUser() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("Hello, this is my very first comment.");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
+
+        // Brand new account (age 0.1 days = 2.4 hours)
+        when(jdbcTemplate.queryForObject(contains("account_created_at"), eq(Double.class), eq(1L))).thenReturn(0.1);
+
+        // High uncertainty trust profile (confidence < 0.25, unpenalized beta=0.0)
+        com.shhmods.engine.trust.UserTrustProfile provisionalUser = new com.shhmods.engine.trust.UserTrustProfile(
+            1L, "tenant1",
+            new com.shhmods.engine.trust.TrustDimension("SPAM", 1.0, 0.0),
+            new com.shhmods.engine.trust.TrustDimension("HARASSMENT", 1.0, 0.0),
+            new com.shhmods.engine.trust.TrustDimension("COORDINATION", 1.0, 0.0),
+            new com.shhmods.engine.trust.TrustDimension("GENERAL_ABUSE", 1.0, 0.0),
+            java.time.Instant.now(), java.time.Instant.now()
+        );
+        when(trustCalculatorService.getProfile(eq(1L), anyString())).thenReturn(provisionalUser);
+
+        DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_provisional", false);
+
+        assertEquals(ModerationDecision.ALLOW_WITH_MONITORING, result.getDecision());
+        assertEquals(Boolean.TRUE, result.getSignals().get("monitoring_recommended"));
+        assertEquals(1.0, result.getRewardWeight());
     }
 }
 

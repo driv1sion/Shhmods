@@ -152,9 +152,6 @@ public class TrustCalculatorService {
         double coordBeta = applyDecay(rs.getDouble("coordination_beta"), rs.getTimestamp("coordination_last_penalty_at"), now, decayRate);
 
         // General
-        double generalAlpha = rs.getDouble("general_alpha");
-        double generalBeta = applyDecay(rs.getDouble("general_beta"), rs.getTimestamp("general_last_penalty_at"), now, decayRate);
-
         Timestamp lastActiveTs = rs.getTimestamp("last_active_at");
         Timestamp updatedTs = rs.getTimestamp("updated_at");
 
@@ -164,7 +161,6 @@ public class TrustCalculatorService {
             new TrustDimension("SPAM", spamAlpha, spamBeta),
             new TrustDimension("HARASSMENT", harassAlpha, harassBeta),
             new TrustDimension("COORDINATION", coordAlpha, coordBeta),
-            new TrustDimension("GENERAL_ABUSE", generalAlpha, generalBeta),
             lastActiveTs != null ? lastActiveTs.toInstant() : now,
             updatedTs != null ? updatedTs.toInstant() : now
         );
@@ -186,7 +182,6 @@ public class TrustCalculatorService {
             new TrustDimension("SPAM", 1.0, 0.0),
             new TrustDimension("HARASSMENT", 1.0, 0.0),
             new TrustDimension("COORDINATION", 1.0, 0.0),
-            new TrustDimension("GENERAL_ABUSE", 1.0, 0.0),
             now,
             now
         );

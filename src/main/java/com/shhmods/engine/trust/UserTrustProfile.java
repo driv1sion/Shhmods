@@ -23,7 +23,6 @@ public class UserTrustProfile {
                             TrustDimension spam, 
                             TrustDimension harassment, 
                             TrustDimension coordination, 
-                            TrustDimension generalAbuse,
                             Instant lastActiveAt, 
                             Instant updatedAt) {
         this.userId = userId;
@@ -31,9 +30,20 @@ public class UserTrustProfile {
         this.spam = spam;
         this.harassment = harassment;
         this.coordination = coordination;
-        this.generalAbuse = generalAbuse;
         this.lastActiveAt = lastActiveAt;
         this.updatedAt = updatedAt;
+    }
+
+    /** Backward-compatible constructor for legacy callers specifying generalAbuse. */
+    public UserTrustProfile(Long userId, String tenantId, 
+                            TrustDimension spam, 
+                            TrustDimension harassment, 
+                            TrustDimension coordination, 
+                            TrustDimension generalAbuse,
+                            Instant lastActiveAt, 
+                            Instant updatedAt) {
+        this(userId, tenantId, spam, harassment, coordination, lastActiveAt, updatedAt);
+        this.generalAbuse = generalAbuse;
     }
 
     /**
@@ -66,8 +76,10 @@ public class UserTrustProfile {
         map.put("trust_harassment_confidence", Math.round(harassment.getConfidence() * 1000.0) / 1000.0);
         map.put("trust_coordination_score", Math.round(coordination.getScore() * 1000.0) / 1000.0);
         map.put("trust_coordination_confidence", Math.round(coordination.getConfidence() * 1000.0) / 1000.0);
-        map.put("trust_general_score", Math.round(generalAbuse.getScore() * 1000.0) / 1000.0);
-        map.put("trust_general_confidence", Math.round(generalAbuse.getConfidence() * 1000.0) / 1000.0);
+        if (generalAbuse != null) {
+            map.put("trust_general_score", Math.round(generalAbuse.getScore() * 1000.0) / 1000.0);
+            map.put("trust_general_confidence", Math.round(generalAbuse.getConfidence() * 1000.0) / 1000.0);
+        }
         return map;
     }
 

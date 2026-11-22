@@ -146,7 +146,7 @@ Shhmods includes a benchmark harness to empirically compare moderation architect
 1. **Baseline A:** Keyword & Regex Filter
 2. **Baseline B:** Keyword Filter + Per-Account Token Bucket Rate Limiting
 3. **Baseline C:** Supervised Toxicity Classifier + Rate Limiting
-4. **Baseline D:** Shhmods 2.0 (Multidimensional Trust + Coordination Graph + Calibrated Policy)
+4. **Baseline D:** Shhmods (Multidimensional Trust + Coordination Graph + Calibrated Policy)
 
 ### Evaluation Scenarios:
 - **Legitimate High-Volume Event:** Synchronized benign discussion (measures false positive resistance).

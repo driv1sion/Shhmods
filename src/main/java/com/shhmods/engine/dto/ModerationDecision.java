@@ -3,7 +3,10 @@ package com.shhmods.engine.dto;
 public enum ModerationDecision {
     ALLOW,
     ALLOW_WITH_MONITORING,
-    REVIEW,
+    RATE_LIMIT,
     THROTTLE,
-    BLOCK
+    REVIEW,
+    TEMPORARY_HIDE,
+    BLOCK,
+    ESCALATE
 }

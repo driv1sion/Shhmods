@@ -170,7 +170,7 @@ public class DecisionEngine {
             }
         }
 
-        // ── Phase 3: Multi-signal coordination risk (async pre-computed) ─────────────
+        // Multi-signal coordination risk (async pre-computed)
         CoordinationScore coordScore = coordinationEngine.getScore(userId, request.getTenantId());
         signals.put("coord_risk_score",        coordScore.getRiskScore());
         signals.put("coord_in_cluster",         coordScore.isInActiveCluster());
@@ -182,22 +182,22 @@ public class DecisionEngine {
             signals.put("coord_risk_label",     coordScore.getRiskLabel());
         }
 
-        // Legacy hash-cluster check (still valuable for exact-match rings)
-        Integer maxSharedHashes = 0;
-        try {
-            maxSharedHashes = jdbcTemplate.queryForObject(
-                "SELECT MAX(shared_hashes) FROM content_clusters WHERE poster_a = ? OR poster_b = ?",
-                Integer.class, userId, userId);
-            maxSharedHashes = maxSharedHashes == null ? 0 : maxSharedHashes;
-        } catch (Exception ignored) {}
-        signals.put("coordination_hash_cluster", maxSharedHashes);
+        // Coordination risk derived from in-memory pre-computed graph snapshot and trust standing
+        signals.put("coordination_hash_cluster", 0);
 
         boolean hasCoordinationRisk = coordScore.isElevatedRisk()
-            || maxSharedHashes >= 2
             || profile.hasCoordinationRisk();
 
         if (hasCoordinationRisk) {
             if (!canBypass("COORDINATION", policies, spamTrust, accountAgeDays)) {
+                @SuppressWarnings("unchecked")
+                List<String> flagged = (List<String>) signals.get("onnx_flagged_categories");
+                boolean isSevere = isToxic && flagged != null && (flagged.contains("threat") || flagged.contains("severe_toxic"));
+                if (isSevere) {
+                    return new DecisionResult(ModerationDecision.ESCALATE,
+                        "Coordinated severe threat campaign: " + coordScore.getRiskLabel(), signals, 1, normalizedText)
+                        .withTrustPenalty("HARASSMENT", 30.0, 0.0000005);
+                }
                 String coordReason = coordScore.isInActiveCluster()
                     ? "Multi-signal coordination detected: " + coordScore.getRiskLabel()
                     : "Coordinated posting behavior detected";
@@ -252,29 +252,53 @@ public class DecisionEngine {
                         : "AI flagged as toxic";
 
                 boolean isSevere = flagged != null && (flagged.contains("threat") || flagged.contains("severe_toxic"));
+                Double toxicityScore = (Double) signals.getOrDefault("onnx_toxicity_score", 0.0);
 
-                // Least-restrictive enforcement:
-                // Established contributors involved in arguments receive REVIEW instead of BLOCK
                 ModerationDecision decision;
                 double penalty;
 
-                if (isSevere) {
-                    decision = ModerationDecision.BLOCK;
-                    penalty = 25.0;
+                // Model abstention: scores in [0.50, 0.80) route to human review instead of hard block
+                // If classifier probability is in ambiguous band [0.50, 0.80) and not severe threat:
+                // Engine abstains from automated BLOCK and routes to least-restrictive REVIEW
+                if (toxicityScore < 0.80 && !isSevere) {
+                    signals.put("model_abstained", true);
+                    signals.put("abstention_reason", "Classifier probability in ambiguous band [0.50, 0.80); routed to human review");
+                    decision = ModerationDecision.REVIEW;
+                    penalty = 5.0;
+                } else if (isSevere) {
+                    if (coordScore.isElevatedRisk()) {
+                        decision = ModerationDecision.ESCALATE;
+                        penalty = 30.0;
+                    } else {
+                        decision = ModerationDecision.BLOCK;
+                        penalty = 25.0;
+                    }
                 } else if (profile.isEstablishedPositiveContributor()) {
+                    // Established contributors involved in heated arguments receive REVIEW
                     decision = ModerationDecision.REVIEW;
                     penalty = 5.0;
                 } else if (profile.getHarassment().getScore() < 0.50) {
-                    decision = ModerationDecision.BLOCK; // Repeat harasser
+                    // Repeat harasser with low standing
+                    decision = ModerationDecision.BLOCK;
                     penalty = 20.0;
                 } else {
-                    decision = ModerationDecision.REVIEW;
+                    // Soft-hidden with user appeal prompt for ordinary users
+                    signals.put("appeal_prompt_eligible", true);
+                    decision = ModerationDecision.TEMPORARY_HIDE;
                     penalty = 10.0;
                 }
 
                 return new DecisionResult(decision, reason, signals, 1, normalizedText)
                     .withTrustPenalty("HARASSMENT", penalty, 0.000001);
             }
+        }
+
+        // Provisional monitoring for brand new accounts with high uncertainty
+        if (accountAgeDays < 1.0 && profile.getSpam().getConfidence() < 0.35) {
+            signals.put("monitoring_recommended", true);
+            return new DecisionResult(ModerationDecision.ALLOW_WITH_MONITORING,
+                "Passed checks (provisional new user monitoring)", signals, 1, normalizedText)
+                .withPositiveObservation(1.0);
         }
 
         // Reward clean, legitimate participation to build sustained trust

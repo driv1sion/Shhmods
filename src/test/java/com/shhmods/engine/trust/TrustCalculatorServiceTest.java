@@ -123,10 +123,6 @@ public class TrustCalculatorServiceTest {
                     when(rs.getDouble("coordination_beta")).thenReturn(0.0);
                     when(rs.getTimestamp("coordination_last_penalty_at")).thenReturn(null);
 
-                    when(rs.getDouble("general_alpha")).thenReturn(10.0);
-                    when(rs.getDouble("general_beta")).thenReturn(0.0);
-                    when(rs.getTimestamp("general_last_penalty_at")).thenReturn(null);
-
                     return List.of(mapper.mapRow(rs, 1));
                 });
 

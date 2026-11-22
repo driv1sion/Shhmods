@@ -7,10 +7,16 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * Transactional outbox processor. Disabled by default to prevent polling empty database locks.
+ * Enable by setting shhmods.outbox.worker.enabled=true when integrating with an external broker (Kafka/RabbitMQ).
+ */
 @Component
+@ConditionalOnProperty(name = "shhmods.outbox.worker.enabled", havingValue = "true", matchIfMissing = false)
 public class OutboxWorker {
 
     private static final Logger logger = LoggerFactory.getLogger(OutboxWorker.class);

@@ -28,6 +28,23 @@ public class ContentService {
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
     private final com.shhmods.engine.trust.TrustCalculatorService trustCalculatorService;
+    private final com.shhmods.engine.metrics.ShhmodsMetrics shhmodsMetrics;
+
+    public ContentService(JdbcTemplate jdbcTemplate, 
+                          OnnxClassifierService onnxClassifierService, 
+                          DecisionEngine decisionEngine, 
+                          ObjectMapper objectMapper,
+                          PlatformTransactionManager transactionManager,
+                          com.shhmods.engine.trust.TrustCalculatorService trustCalculatorService,
+                          com.shhmods.engine.metrics.ShhmodsMetrics shhmodsMetrics) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.onnxClassifierService = onnxClassifierService;
+        this.decisionEngine = decisionEngine;
+        this.objectMapper = objectMapper;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.trustCalculatorService = trustCalculatorService;
+        this.shhmodsMetrics = shhmodsMetrics;
+    }
 
     public ContentService(JdbcTemplate jdbcTemplate, 
                           OnnxClassifierService onnxClassifierService, 
@@ -35,12 +52,7 @@ public class ContentService {
                           ObjectMapper objectMapper,
                           PlatformTransactionManager transactionManager,
                           com.shhmods.engine.trust.TrustCalculatorService trustCalculatorService) {
-        this.jdbcTemplate = jdbcTemplate;
-        this.onnxClassifierService = onnxClassifierService;
-        this.decisionEngine = decisionEngine;
-        this.objectMapper = objectMapper;
-        this.transactionTemplate = new TransactionTemplate(transactionManager);
-        this.trustCalculatorService = trustCalculatorService;
+        this(jdbcTemplate, onnxClassifierService, decisionEngine, objectMapper, transactionManager, trustCalculatorService, null);
     }
 
     public ContentService(JdbcTemplate jdbcTemplate, 
@@ -48,7 +60,7 @@ public class ContentService {
                           DecisionEngine decisionEngine, 
                           ObjectMapper objectMapper,
                           PlatformTransactionManager transactionManager) {
-        this(jdbcTemplate, onnxClassifierService, decisionEngine, objectMapper, transactionManager, new com.shhmods.engine.trust.TrustCalculatorService(jdbcTemplate));
+        this(jdbcTemplate, onnxClassifierService, decisionEngine, objectMapper, transactionManager, new com.shhmods.engine.trust.TrustCalculatorService(jdbcTemplate), null);
     }
 
     public ModerationResponse createContent(ContentRequest request) {
@@ -95,14 +107,19 @@ public class ContentService {
         com.shhmods.engine.ml.ToxicityResult toxicityResult = onnxClassifierService.classify(request.getContentText());
 
         // 5. Decision Engine Evaluation - EXECUTED OUTSIDE DB WRITE TRANSACTION
+        long startNanos = System.nanoTime();
         DecisionResult result = decisionEngine.evaluate(request, userId, contentHash, toxicityResult);
+        long durationNanos = System.nanoTime() - startNanos;
+        if (shhmodsMetrics != null) {
+            shhmodsMetrics.recordDecision(result.getDecision(), durationNanos);
+        }
 
         // 6. Atomic persistence of Content, Immutable Decision Snapshot with Hash Chain, Trust, and Outbox
         return transactionTemplate.execute(status -> {
             boolean isVisible = (result.getDecision() == ModerationDecision.ALLOW || result.getDecision() == ModerationDecision.ALLOW_WITH_MONITORING);
 
             Long contentId = null;
-            if (result.getDecision() != ModerationDecision.THROTTLE) {
+            if (result.getDecision() != ModerationDecision.THROTTLE && result.getDecision() != ModerationDecision.RATE_LIMIT) {
                 String contentSql = """
                     INSERT INTO content (tenant_id, user_id, content_text, content_type, content_hash, is_visible)
                     VALUES (?, ?, ?, ?, ?, ?)
@@ -149,14 +166,25 @@ public class ContentService {
                 trustCalculatorService.recordPositiveObservation(userId, request.getTenantId(), result.getRewardWeight());
             }
 
-            // 6.4 Record Flag if content is flagged for review or blocked
-            if (contentId != null && (result.getDecision() == ModerationDecision.REVIEW || result.getDecision() == ModerationDecision.BLOCK)) {
+            // 6.4 Record Flag if content is flagged for review, soft-hidden, blocked, or escalated
+            boolean shouldFlag = result.getDecision() == ModerationDecision.REVIEW 
+                || result.getDecision() == ModerationDecision.TEMPORARY_HIDE
+                || result.getDecision() == ModerationDecision.BLOCK 
+                || result.getDecision() == ModerationDecision.ESCALATE;
+
+            if (contentId != null && shouldFlag) {
+                String flagStatus = switch (result.getDecision()) {
+                    case TEMPORARY_HIDE -> "SOFT_HIDDEN";
+                    case ESCALATE -> "ESCALATED";
+                    case BLOCK -> "BLOCKED";
+                    default -> "PENDING";
+                };
                 String flagSql = """
                     INSERT INTO content_flag (content_id, flag_type, reason, status)
-                    VALUES (?, ?, ?, 'PENDING')
+                    VALUES (?, ?, ?, ?)
                     """;
                 String flagType = Boolean.TRUE.equals(result.getSignals().get("onnx_toxic")) ? "AI_TOXICITY" : "RULE_MATCH";
-                jdbcTemplate.update(flagSql, contentId, flagType, result.getReason());
+                jdbcTemplate.update(flagSql, contentId, flagType, result.getReason(), flagStatus);
             }
 
             // 6.5 Transactional Outbox 

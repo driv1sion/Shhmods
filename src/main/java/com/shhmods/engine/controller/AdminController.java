@@ -1,9 +1,14 @@
 package com.shhmods.engine.controller;
 
+import com.shhmods.engine.appeal.AppealDetailDto;
+import com.shhmods.engine.appeal.AppealResolutionRequest;
+import com.shhmods.engine.appeal.AppealResponse;
+import com.shhmods.engine.appeal.AppealService;
 import com.shhmods.engine.coordination.CoordinationEngine;
 import com.shhmods.engine.simulation.PolicyConfig;
 import com.shhmods.engine.simulation.PolicySimulationService;
 import com.shhmods.engine.simulation.SimulationResult;
+import jakarta.validation.Valid;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -18,6 +23,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/v1/admin")
@@ -29,19 +35,32 @@ public class AdminController {
     private final com.shhmods.engine.service.ContentService contentService;
     private final PolicySimulationService policySimulationService;
     private final CoordinationEngine coordinationEngine;
+    private final AppealService appealService;
 
     public AdminController(JdbcTemplate jdbcTemplate,
                            ObjectMapper objectMapper,
                            com.shhmods.engine.ml.OnnxClassifierService onnxClassifierService,
                            com.shhmods.engine.service.ContentService contentService,
                            PolicySimulationService policySimulationService,
-                           CoordinationEngine coordinationEngine) {
+                           CoordinationEngine coordinationEngine,
+                           AppealService appealService) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
         this.onnxClassifierService = onnxClassifierService;
         this.contentService = contentService;
         this.policySimulationService = policySimulationService;
         this.coordinationEngine = coordinationEngine;
+        this.appealService = appealService;
+    }
+
+    /** Backward-compatible 6-arg constructor. */
+    public AdminController(JdbcTemplate jdbcTemplate,
+                           ObjectMapper objectMapper,
+                           com.shhmods.engine.ml.OnnxClassifierService onnxClassifierService,
+                           com.shhmods.engine.service.ContentService contentService,
+                           PolicySimulationService policySimulationService,
+                           CoordinationEngine coordinationEngine) {
+        this(jdbcTemplate, objectMapper, onnxClassifierService, contentService, policySimulationService, coordinationEngine, null);
     }
 
     @PostMapping("/classify")
@@ -132,9 +151,7 @@ public class AdminController {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of("status", "ERROR", "message", "Content not found"));
     }
 
-    // ══════════════════════════════════════════════════════════════════════════════
-    // Phase 4: Counterfactual Policy Simulation
-    // ══════════════════════════════════════════════════════════════════════════════
+    // ── Policy Simulation ────────────────────────────────────────────────────────
 
     /**
      * Runs a deterministic counterfactual simulation of a candidate policy against
@@ -179,9 +196,7 @@ public class AdminController {
             """, tenantId);
     }
 
-    // ══════════════════════════════════════════════════════════════════════════════
-    // Phase 3: Coordination Incidents API
-    // ══════════════════════════════════════════════════════════════════════════════
+    // ── Coordination Intelligence ────────────────────────────────────────────────
 
     /**
      * Returns active (non-expired) coordination incidents for a tenant.
@@ -245,6 +260,47 @@ public class AdminController {
         coordinationEngine.runAnalysis();
         return ResponseEntity.ok(Map.of("status", "SUCCESS",
             "message", "Coordination analysis triggered"));
+    }
+
+    // ── Appeal Resolution Workflow ───────────────────────────────────────────────
+
+    /**
+     * Retrieves the appeal inspection queue for moderators, populated with the
+     * complete immutable signal snapshot recorded at decision time.
+     */
+    @GetMapping("/appeals")
+    public List<AppealDetailDto> getAppeals(
+            @RequestParam(value = "tenant_id", defaultValue = "GLOBAL") String tenantId,
+            @RequestParam(value = "status", defaultValue = "PENDING") String status,
+            @RequestParam(value = "limit", defaultValue = "50") int limit,
+            @RequestParam(value = "offset", defaultValue = "0") int offset) {
+        if (appealService == null) return List.of();
+        return appealService.getAppeals(tenantId, status, limit, offset);
+    }
+
+    /**
+     * Resolves an appeal by either OVERTURNING or UPHOLDING the enforcement decision.
+     * Overturning restores content visibility, applies a compensating trust event,
+     * updates moderation_event to OVERTURNED_ON_APPEAL, and flags contested evidence.
+     */
+    @PostMapping("/appeals/{id}/resolve")
+    public ResponseEntity<?> resolveAppeal(
+            @PathVariable("id") UUID appealId,
+            @Valid @RequestBody AppealResolutionRequest request) {
+        if (appealService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(Map.of("status", "ERROR", "message", "AppealService not configured"));
+        }
+        try {
+            AppealResponse response = appealService.resolveAppeal(appealId, request);
+            return ResponseEntity.ok(response);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(Map.of("status", "ERROR", "message", e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(Map.of("status", "ERROR", "message", e.getMessage()));
+        }
     }
 
     @PostMapping("/policy")

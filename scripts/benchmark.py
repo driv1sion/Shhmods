@@ -18,10 +18,13 @@ Baselines:
 import argparse
 import collections
 import difflib
+import json
 import math
 import random
 import sys
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -138,7 +141,7 @@ class BaselineC_ClassifierRateLimit:
         
         return Decision(Action.ALLOW, "Clean", [], {"toxicity": tox_score})
 
-# Baseline D: Shhmods 2.0 (Multidimensional Trust + Temporal/Semantic Coordination + Reversible Policy)
+# Baseline D: Shhmods (Multidimensional Trust + Temporal/Semantic Coordination + Reversible Policy)
 class BaselineD_ShhmodsEngine:
     def __init__(self):
         self.trust_scores: Dict[str, Dict[str, float]] = collections.defaultdict(lambda: {
@@ -217,6 +220,74 @@ class BaselineD_ShhmodsEngine:
                 return Decision(Action.RATE_LIMIT, "Distributed URL spam wave detected", ["DISTRIBUTED_SPAM_WAVE"])
 
         return Decision(Action.ALLOW, "Clean", [], {"tox": tox_score})
+
+# Live API Adapter: Evaluates against a running Spring Boot instance via HTTP
+class LiveApiEngine:
+    def __init__(self, base_url: str = "http://localhost:8080"):
+        self.base_url = base_url.rstrip("/")
+        self.endpoint = f"{self.base_url}/api/v1/content"
+        self.latencies: List[float] = []
+
+    def check_health(self) -> bool:
+        for path in ["/actuator/health", "/api/v1/admin/leaderboard", "/api/v1/admin/flags"]:
+            try:
+                req = urllib.request.Request(f"{self.base_url}{path}", headers={"Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    if resp.status == 200:
+                        return True
+            except Exception:
+                continue
+        return False
+
+    def evaluate(self, event: Event) -> Decision:
+        payload = {
+            "tenantId": event.tenant_id,
+            "externalUserId": event.user_id,
+            "username": event.username,
+            "contentText": event.content_text,
+            "contentType": "POST"
+        }
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            self.endpoint,
+            data=data,
+            headers={"Content-Type": "application/json", "Accept": "application/json"}
+        )
+
+        t_start = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                self.latencies.append(elapsed_ms)
+                body = json.loads(resp.read().decode("utf-8"))
+                decision_str = body.get("decision", "ALLOW")
+                reason = body.get("reason", "")
+                signals = body.get("signals", {})
+                action = self._map_action(decision_str)
+                return Decision(action, reason, [], signals)
+        except urllib.error.HTTPError as e:
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            self.latencies.append(elapsed_ms)
+            if e.code == 429:
+                return Decision(Action.RATE_LIMIT, "429 Rate Limit Exceeded", ["HTTP_429"])
+            body_text = e.read().decode("utf-8") if e.fp else ""
+            return Decision(Action.BLOCK, f"HTTP {e.code}: {body_text}", [f"HTTP_{e.code}"])
+        except Exception as e:
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            self.latencies.append(elapsed_ms)
+            return Decision(Action.ALLOW, f"Connection error: {e}", ["OFFLINE_ERROR"])
+
+    def _map_action(self, decision_str: str) -> str:
+        d = str(decision_str).upper()
+        if d in ("BLOCK", "ESCALATE"):
+            return Action.BLOCK
+        elif d in ("REVIEW", "TEMPORARY_HIDE"):
+            return Action.REVIEW
+        elif d in ("RATE_LIMIT", "THROTTLE"):
+            return Action.RATE_LIMIT
+        elif d == "ALLOW_WITH_MONITORING":
+            return Action.ALLOW_WITH_MONITORING
+        return Action.ALLOW
 
 # ---------------------------------------------------------------------------
 # Workload Generator
@@ -393,7 +464,10 @@ def evaluate_baseline(baseline, events: List[Event]) -> BenchmarkMetrics:
 # ---------------------------------------------------------------------------
 
 def print_results_table(results: Dict[str, BenchmarkMetrics]):
-    header = f"{'Metric':<34} | {'Baseline A (Keywords)':<21} | {'Baseline B (KW + Rate)':<21} | {'Baseline C (ML + Rate)':<21} | {'Baseline D (Shhmods 2.0)':<22}"
+    cols = list(results.keys())
+    col_width = 24
+    header_parts = [f"{'Metric':<34}"] + [f"{c[:col_width]:<{col_width}}" for c in cols]
+    header = " | ".join(header_parts)
     divider = "-" * len(header)
     
     print("\n" + "=" * len(header))
@@ -403,8 +477,8 @@ def print_results_table(results: Dict[str, BenchmarkMetrics]):
     print(divider)
 
     def row(label, key_fn):
-        vals = [key_fn(results[b]) for b in ["Baseline A", "Baseline B", "Baseline C", "Baseline D"]]
-        print(f"{label:<34} | {vals[0]:<21} | {vals[1]:<21} | {vals[2]:<21} | {vals[3]:<22}")
+        vals = [f"{key_fn(results[c]):<{col_width}}" for c in cols]
+        print(f"{label:<34} | " + " | ".join(vals))
 
     row("Benign False Positive Rate", lambda m: f"{(m.false_positives / m.benign_total * 100):.1f}% ({m.false_positives}/{m.benign_total})")
     row("Adversarial Recall", lambda m: f"{(m.true_positives / m.adversarial_total * 100):.1f}% ({m.true_positives}/{m.adversarial_total})")
@@ -417,30 +491,71 @@ def print_results_table(results: Dict[str, BenchmarkMetrics]):
     print("\n[KEY TAKEAWAY]:")
     print(" - Baseline A & B fail on paraphrased swarms (0% campaign recall) and rotating spam farms.")
     print(" - Baseline C detects isolated toxicity but misses paraphrased coordination (messages contain no toxic words).")
-    print(" - Baseline D (Shhmods 2.0) detects the paraphrased campaign via temporal burst + target concentration")
+    print(" - Baseline D (Shhmods) detects the paraphrased campaign via temporal burst + target concentration")
     print("   while maintaining low FPR during legitimate synchronized discussions.\n")
 
 def main():
     parser = argparse.ArgumentParser(description="Run Shhmods Adversarial Benchmark")
-    parser.add_argument("--compare-baselines", action="store_true", default=True, help="Compare all 4 baselines")
+    parser.add_argument("--compare-baselines", action="store_true", default=True,
+                        help="Compare all baseline engines (default: True)")
+    parser.add_argument("--live-api", nargs="?", const="http://localhost:8080", default=None,
+                        help="Run benchmark against live Spring Boot API instance (default: http://localhost:8080)")
+    parser.add_argument("--ci", action="store_true", default=False,
+                        help="Run in CI mode with regression threshold assertions")
     args = parser.parse_args()
 
     print("[*] Generating controlled adversarial & benign event streams...")
     events = generate_workload()
     print(f"[*] Generated {len(events)} events across 4 distinct scenarios.")
 
-    baselines = {
-        "Baseline A": BaselineA_KeywordOnly(),
-        "Baseline B": BaselineB_KeywordRateLimit(max_per_minute=3),
-        "Baseline C": BaselineC_ClassifierRateLimit(max_per_minute=3, threshold=0.75),
-        "Baseline D": BaselineD_ShhmodsEngine()
-    }
+    baselines = {}
+    if args.compare_baselines or not args.live_api:
+        baselines["Baseline A (Keywords)"] = BaselineA_KeywordOnly()
+        baselines["Baseline B (KW + Rate)"] = BaselineB_KeywordRateLimit(max_per_minute=3)
+        baselines["Baseline C (ML + Rate)"] = BaselineC_ClassifierRateLimit(max_per_minute=3, threshold=0.75)
+        baselines["Baseline D (Shhmods)"] = BaselineD_ShhmodsEngine()
+
+    if args.live_api:
+        live_url = args.live_api
+        live_engine = LiveApiEngine(live_url)
+        print(f"[*] Checking connection to live API at {live_url}...")
+        if not live_engine.check_health():
+            print(f"[!] Warning: Could not verify health at {live_url}. Ensure backend is running via './gradlew bootRun'.")
+        else:
+            print(f"[*] Successfully connected to live backend at {live_url}.")
+        baselines["Live Spring Boot API"] = live_engine
 
     results = {}
     for name, engine in baselines.items():
+        print(f"[*] Evaluating '{name}'...")
         results[name] = evaluate_baseline(engine, events)
 
     print_results_table(results)
+
+    # CI Regression assertions
+    target_engine = "Live Spring Boot API" if args.live_api and "Live Spring Boot API" in results else "Baseline D (Shhmods)"
+    if target_engine in results:
+        m = results[target_engine]
+        fpr = (m.false_positives / m.benign_total) * 100.0
+        campaign_recall = (m.coordinated_attacks_caught / m.coordinated_attacks_total) * 100.0
+        adv_recall = (m.true_positives / m.adversarial_total) * 100.0
+
+        print(f"[*] Verifying regression bounds for '{target_engine}'...")
+        errors = []
+        if fpr > 2.0:
+            errors.append(f"FPR exceeded threshold: {fpr:.1f}% > 2.0%")
+        if campaign_recall < 70.0:
+            errors.append(f"Campaign recall below threshold: {campaign_recall:.1f}% < 70.0%")
+        if adv_recall < 60.0:
+            errors.append(f"Adversarial recall below threshold: {adv_recall:.1f}% < 60.0%")
+
+        if errors:
+            print("\n[FAIL] CI Benchmark Regression Check FAILED:")
+            for err in errors:
+                print(f"  - {err}")
+            sys.exit(1)
+        else:
+            print(f"[PASS] All benchmark regression bounds satisfied for '{target_engine}' (FPR={fpr:.1f}%, Campaign Recall={campaign_recall:.1f}%).\n")
 
 if __name__ == "__main__":
     main()

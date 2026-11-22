@@ -1,8 +1,8 @@
-# Deterministic Policy Replay & Counterfactual Simulation (Phase 4)
+# Deterministic Policy Replay & Counterfactual Simulation
 
 In conventional content moderation platforms, changing a threshold (e.g. lowering toxicity tolerance or increasing burst limits) is a blind leap into production: administrators have no reliable way to know whether the change will accidentally block hundreds of innocent community members or double moderator review queues.
 
-Shhmods 2.0 provides **Deterministic Counterfactual Policy Simulation** (`PolicySimulationService`), allowing platform administrators to test candidate rule changes against historical event data prior to deployment.
+Shhmods provides **Deterministic Counterfactual Policy Simulation** (`PolicySimulationService`), allowing platform administrators to test candidate rule changes against historical event data prior to deployment.
 
 ---
 

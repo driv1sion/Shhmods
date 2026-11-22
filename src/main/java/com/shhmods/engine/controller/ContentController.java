@@ -33,7 +33,7 @@ public class ContentController {
         try {
             ModerationResponse response = contentService.createContent(request, idempotencyKey);
 
-            if (response.getDecision() == ModerationDecision.THROTTLE) {
+            if (response.getDecision() == ModerationDecision.THROTTLE || response.getDecision() == ModerationDecision.RATE_LIMIT) {
                 return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
             }
 

@@ -19,6 +19,7 @@ dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
     implementation 'org.springframework.boot:spring-boot-starter-web'
     implementation 'org.springframework.boot:spring-boot-starter-validation'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
     implementation 'com.bucket4j:bucket4j-core:8.10.1'
     implementation 'com.microsoft.onnxruntime:onnxruntime:1.17.1'
     implementation 'org.flywaydb:flyway-core'
@@ -35,4 +36,16 @@ dependencies {
 tasks.named('test') {
     useJUnitPlatform()
     environment "TESTCONTAINERS_RYUK_DISABLED", "true"
+}
+
+tasks.register('benchmark', Exec) {
+    group = 'verification'
+    description = 'Runs the Adversarial Evaluation Lab Benchmark Suite with regression bounds'
+    commandLine 'python3', 'scripts/benchmark.py', '--ci'
+}
+
+tasks.register('latencyBenchmark', Exec) {
+    group = 'verification'
+    description = 'Runs the Empirical Latency & Concurrency Benchmark Suite'
+    commandLine 'python3', 'scripts/latency_benchmark.py', '--quick'
 }

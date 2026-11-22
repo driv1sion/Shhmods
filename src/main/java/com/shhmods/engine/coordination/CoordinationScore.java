@@ -12,7 +12,7 @@ import java.time.Instant;
  * rather than blocking the synchronous request path.</p>
  *
  * <p>Both {@code freshnessSeconds} and {@code snapshotVersion} are stamped into
- * {@code moderation_event.signals} so that policy replays in Phase 4 can faithfully
+ * {@code moderation_event.signals} so that counterfactual policy simulations can faithfully
  * reconstruct the information available at decision time.</p>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)

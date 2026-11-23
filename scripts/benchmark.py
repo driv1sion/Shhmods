@@ -498,6 +498,8 @@ def main():
     parser = argparse.ArgumentParser(description="Run Shhmods Adversarial Benchmark")
     parser.add_argument("--compare-baselines", action="store_true", default=True,
                         help="Compare all baseline engines (default: True)")
+    parser.add_argument("--scenarios", type=str, default="all",
+                        help="Workload scenarios to evaluate (default: all)")
     parser.add_argument("--live-api", nargs="?", const="http://localhost:8080", default=None,
                         help="Run benchmark against live Spring Boot API instance (default: http://localhost:8080)")
     parser.add_argument("--ci", action="store_true", default=False,

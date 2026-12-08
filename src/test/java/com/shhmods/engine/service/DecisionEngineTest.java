@@ -18,6 +18,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.lenient;
@@ -70,7 +72,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), eq("hash1"))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), eq("hash1"))).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), eq("tenant1"), any(String.class), any(String.class), any(String.class), eq("tenant1"))).thenReturn(false);
 
         DecisionResult result = decisionEngine.evaluate(req, 1L, "hash1", false);
@@ -127,7 +129,7 @@ public class DecisionEngineTest {
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
         // Duplicate found
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), eq("hash3"))).thenReturn(1);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), eq("hash3"))).thenReturn(1);
 
         DecisionResult result = decisionEngine.evaluate(req, 1L, "hash3", false);
 
@@ -143,7 +145,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), eq("hash_coord"))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), eq("hash_coord"))).thenReturn(0);
         
         // Coordination detected via CoordinationEngine
         com.shhmods.engine.coordination.CoordinationScore coordScore =
@@ -159,6 +161,30 @@ public class DecisionEngineTest {
     }
 
     @Test
+    void testReviewOnLiveTargetConcentration() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("Everyone report this user right now");
+        req.setTargetUserId("victim_99");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), eq("hash_target"))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), eq("tenant1"), any(String.class), any(String.class), any(String.class), eq("tenant1"))).thenReturn(false);
+
+        // Three other distinct accounts already targeted the same victim in the last 10 minutes.
+        when(jdbcTemplate.queryForObject(contains("target_external_user_id"), eq(Integer.class),
+                eq("tenant1"), eq("victim_99"), eq(1L))).thenReturn(3);
+
+        DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_target", false);
+
+        assertEquals(ModerationDecision.REVIEW, result.getDecision());
+        assertTrue(result.getReason().contains("Live target concentration"));
+        assertTrue(result.getTriggeredRules().contains("LIVE_TARGET_CONCENTRATION"));
+        assertEquals(3, result.getSignals().get("target_distinct_actors_10m"));
+    }
+
+    @Test
     void testReviewOnBannedWord() {
         ContentRequest req = new ContentRequest();
         req.setTenantId("tenant1");
@@ -166,7 +192,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), eq("hash4"))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), eq("hash4"))).thenReturn(0);
         
         // Banned word match
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), eq("tenant1"), eq("you are badword"), eq("you are badword"), eq("you are badword"), eq("tenant1"))).thenReturn(true);
@@ -185,7 +211,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), eq("hash5"))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), eq("hash5"))).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), eq("tenant1"), eq("something toxic"), eq("something toxic"), eq("something toxic"), eq("tenant1"))).thenReturn(false);
 
         // isToxic = true
@@ -203,7 +229,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), eq("hash_url"))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), eq("hash_url"))).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), eq("tenant1"), any(String.class), any(String.class), any(String.class), eq("tenant1"))).thenReturn(false);
 
         // The user has a slightly low spam trust (70% < 80%) which triggers URL review gating without policy
@@ -238,7 +264,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), eq("hash_threat"))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), eq("hash_threat"))).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), eq("tenant1"), any(String.class), any(String.class), any(String.class), eq("tenant1"))).thenReturn(false);
 
         com.shhmods.engine.ml.ToxicityResult toxicity = new com.shhmods.engine.ml.ToxicityResult(
@@ -266,7 +292,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), anyString())).thenReturn(0);
 
         // CoordinationEngine detects active campaign cluster
         com.shhmods.engine.coordination.CoordinationScore elevatedScore =
@@ -291,7 +317,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), anyString())).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
 
         DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_snap", false);
@@ -299,14 +325,19 @@ public class DecisionEngineTest {
         Map<String, Object> signals = result.getSignals();
         assertEquals("toxic-bert-v1.0", signals.get("model_version"));
         assertEquals("bert-base-uncased", signals.get("tokenizer_version"));
-        assertEquals("check out https://example.com", signals.get("normalized_text"));
+        assertFalse(signals.containsKey("normalized_text"), "Raw normalized_text must not be persisted in ledger signals");
         assertTrue(signals.containsKey("normalized_length"));
         assertTrue(signals.containsKey("coord_risk_score"));
         assertTrue(signals.containsKey("coord_in_cluster"));
         assertTrue(signals.containsKey("coord_freshness_seconds"));
         assertTrue(signals.containsKey("coord_snapshot_version"));
+        assertTrue(signals.containsKey("coord_is_fresh"));
         assertTrue(signals.containsKey("burst_1m"));
-        assertTrue(signals.containsKey("spam_trust"));
+        assertTrue(signals.containsKey("trust_spam_score"));
+        assertFalse(signals.containsKey("spam_trust"), "Duplicate 0-100 scale key should not be emitted");
+        assertTrue(signals.containsKey("triggered_rules"));
+        assertTrue(signals.containsKey("reversible"));
+        assertTrue(signals.containsKey("appeal_eligible"));
     }
 
     // ── Calibrated Hierarchy & Model Abstention Tests ────────────────────────────
@@ -319,7 +350,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), anyString())).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
 
         // Ambiguous toxicity score in band [0.50, 0.80) with non-severe category
@@ -343,7 +374,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), anyString())).thenReturn(0);
 
         // Elevated coordination risk
         com.shhmods.engine.coordination.CoordinationScore elevatedScore =
@@ -371,7 +402,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), anyString())).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
 
         // Ordinary user (not an established positive contributor, but not low-standing repeat harasser)
@@ -405,7 +436,7 @@ public class DecisionEngineTest {
 
         mockCleanBase();
         when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
-        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), anyString())).thenReturn(0);
         when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
 
         // Brand new account (age 0.1 days = 2.4 hours)
@@ -427,6 +458,56 @@ public class DecisionEngineTest {
         assertEquals(ModerationDecision.ALLOW_WITH_MONITORING, result.getDecision());
         assertEquals(Boolean.TRUE, result.getSignals().get("monitoring_recommended"));
         assertEquals(1.0, result.getRewardWeight());
+    }
+
+    @Test
+    void testStaleCoordinationScoreFallsBackGracefully() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("Checking stale coordination fallback behavior.");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
+
+        // Stale snapshot (900s > 600s freshness threshold) even with high risk score
+        com.shhmods.engine.coordination.CoordinationScore staleScore =
+            com.shhmods.engine.coordination.CoordinationScore.of(
+                0.92, true, 900L, 42L, java.time.Instant.now().minusSeconds(900),
+                "inc-stale", "SUSPECTED_COORDINATED_HARASSMENT");
+        when(coordinationEngine.getScore(eq(1L), eq("tenant1"))).thenReturn(staleScore);
+
+        DecisionResult result = decisionEngine.evaluate(req, 1L, "hash_stale", false);
+
+        assertFalse(staleScore.isFresh());
+        assertFalse(staleScore.isElevatedRisk(), "Stale coordination scores must not trigger elevated risk");
+        assertEquals(ModerationDecision.ALLOW, result.getDecision());
+        assertEquals(Boolean.FALSE, result.getSignals().get("coord_is_fresh"));
+        assertEquals(Boolean.TRUE, result.getSignals().get("coord_stale_fallback"));
+    }
+
+    @Test
+    void testOperationalExplainabilityFieldsOnReviewAndAllow() {
+        ContentRequest req = new ContentRequest();
+        req.setTenantId("tenant1");
+        req.setContentText("Ambiguous borderline comment");
+
+        mockCleanBase();
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '1 minute'"), eq(Integer.class), eq(1L))).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("INTERVAL '24 hours'"), eq(Integer.class), anyLong(), anyString())).thenReturn(0);
+        when(jdbcTemplate.queryForObject(contains("EXISTS"), eq(Boolean.class), any(), any(), any(), any(), any())).thenReturn(false);
+
+        com.shhmods.engine.ml.ToxicityResult ambiguous = new com.shhmods.engine.ml.ToxicityResult(
+            true, 0.65, Map.of("toxic", 0.65), List.of("toxic"), 11L);
+        DecisionResult reviewResult = decisionEngine.evaluate(req, 1L, "hash_explain", ambiguous);
+
+        assertEquals(ModerationDecision.REVIEW, reviewResult.getDecision());
+        assertTrue(reviewResult.isReversible());
+        assertFalse(reviewResult.isAppealEligible());
+        assertEquals(List.of("ONNX_ABSTENTION_REVIEW"), reviewResult.getTriggeredRules());
+        assertNotNull(reviewResult.getConfidenceReason());
+        assertEquals(1, reviewResult.getPolicyVersion());
     }
 }
 

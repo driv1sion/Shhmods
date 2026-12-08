@@ -216,7 +216,7 @@ public class AdminControllerTest {
         ResponseEntity<?> response = adminController.triggerCoordinationAnalysis("GLOBAL");
 
         assertEquals(HttpStatus.OK, response.getStatusCode());
-        verify(coordinationEngine).runAnalysis();
+        verify(coordinationEngine).runAnalysisForTenant("GLOBAL");
     }
 
     // ── Appeals Endpoints Tests ──────────────────────────────────────────────────

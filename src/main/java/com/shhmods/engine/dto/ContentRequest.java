@@ -21,6 +21,8 @@ public class ContentRequest {
     @NotBlank
     private String contentType;
 
+    private String targetUserId;
+
     // Getters and Setters
     public String getTenantId() { return tenantId; }
     public void setTenantId(String tenantId) { this.tenantId = tenantId; }
@@ -39,4 +41,7 @@ public class ContentRequest {
     
     public String getContentType() { return contentType; }
     public void setContentType(String contentType) { this.contentType = contentType; }
+
+    public String getTargetUserId() { return targetUserId; }
+    public void setTargetUserId(String targetUserId) { this.targetUserId = targetUserId; }
 }

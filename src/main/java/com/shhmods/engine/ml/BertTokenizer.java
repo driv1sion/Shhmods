@@ -59,6 +59,19 @@ public class BertTokenizer {
     }
 
     public TokenizedInput tokenize(String text, int maxSeqLength) {
+        return tokenizeInternal(text, maxSeqLength, true);
+    }
+
+    /**
+     * Tokenizes without padding to maxSeqLength, returning tensors sized to the
+     * actual sequence length (minimum 2 for [CLS] + [SEP]) to avoid wasted O(L^2)
+     * transformer attention compute on short texts.
+     */
+    public TokenizedInput tokenizeDynamic(String text, int maxSeqLength) {
+        return tokenizeInternal(text, maxSeqLength, false);
+    }
+
+    private TokenizedInput tokenizeInternal(String text, int maxSeqLength, boolean padToMax) {
         if (text == null) {
             text = "";
         }
@@ -79,16 +92,17 @@ public class BertTokenizer {
         }
 
         // 4. Construct final sequence with [CLS] and [SEP]
-        List<String> finalTokens = new ArrayList<>(maxSeqLength);
+        List<String> finalTokens = new ArrayList<>(wordPieceTokens.size() + 2);
         finalTokens.add(CLS_TOKEN);
         finalTokens.addAll(wordPieceTokens);
         finalTokens.add(SEP_TOKEN);
 
-        long[] inputIds = new long[maxSeqLength];
-        long[] attentionMask = new long[maxSeqLength];
-        long[] tokenTypeIds = new long[maxSeqLength];
+        int seqLen = padToMax ? maxSeqLength : Math.min(finalTokens.size(), maxSeqLength);
+        long[] inputIds = new long[seqLen];
+        long[] attentionMask = new long[seqLen];
+        long[] tokenTypeIds = new long[seqLen];
 
-        for (int i = 0; i < maxSeqLength; i++) {
+        for (int i = 0; i < seqLen; i++) {
             if (i < finalTokens.size()) {
                 String token = finalTokens.get(i);
                 inputIds[i] = tokenToId.getOrDefault(token, unkId);

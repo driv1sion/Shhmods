@@ -191,7 +191,9 @@ public class PolicySimulationService {
     public static String replayDecision(Map<String, Object> signals, PolicyConfig policy) {
 
         // ── 1. Trust gate ─────────────────────────────────────────────────────────
-        double spamTrust = getDouble(signals, "spam_trust", 100.0);
+        double spamTrust = signals.containsKey("trust_spam_score")
+            ? getDouble(signals, "trust_spam_score", 1.0) * 100.0
+            : getDouble(signals, "spam_trust", 100.0);
         double spamTrustNorm = getDouble(signals, "trust_spam_score", 1.0) * 100.0;
         // Use whichever representation is present
         double effectiveSpamTrust = spamTrust > 0 ? spamTrust : spamTrustNorm;

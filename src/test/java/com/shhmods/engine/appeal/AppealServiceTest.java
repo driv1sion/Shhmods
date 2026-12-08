@@ -94,7 +94,7 @@ public class AppealServiceTest {
         verify(jdbcTemplate).update(contains("INSERT INTO appeal"), eq(response.getAppealId()), eq("tenant1"),
             eq(101L), eq(eventId), eq(42L), eq("I was quoting an article contextually."), any(), any(), any());
         verify(jdbcTemplate).update(contains("UPDATE content SET appeal_status = 'PENDING_APPEAL' WHERE content_id = ?"), eq(101L));
-        verify(jdbcTemplate).update(contains("UPDATE moderation_event SET lifecycle_status = 'APPEALED'"), eq(response.getAppealId()), eq(eventId));
+        verify(jdbcTemplate).update(contains("INSERT INTO moderation_event"), eq("tenant1"), eq(42L), eq(101L), eq("hash_abc"), anyString(), eq("APPEALED"), eq("APPEAL_SUBMITTED"), eq(eventId), eq("APPEALED"), eq(response.getAppealId()));
     }
 
     @Test
@@ -238,8 +238,8 @@ public class AppealServiceTest {
         // 4. Verify compensating trust observation applied
         verify(trustCalculatorService).compensateFalsePositive(eq(42L), eq("tenant1"), eq("HARASSMENT"), eq(20.0), contains("Overturned on appeal"));
 
-        // 5. Verify moderation_event updated non-destructively
-        verify(jdbcTemplate).update(contains("UPDATE moderation_event SET lifecycle_status = 'OVERTURNED_ON_APPEAL' WHERE id = ?"), eq(eventId));
+        // 5. Verify append-only compensating event inserted into moderation_event
+        verify(jdbcTemplate).update(contains("INSERT INTO moderation_event"), eq("tenant1"), eq(42L), eq(101L), anyString(), anyString(), eq("ALLOW"), eq("APPEAL_OVERTURNED"), eq(eventId), eq("OVERTURNED_ON_APPEAL"), eq(appealId));
 
         // 6. Verify appeal table updated
         verify(jdbcTemplate).update(contains("SET status = 'APPROVED'"), eq("Approved on context review"), eq("moderator_dan"), eq(20.0), eq(appealId));
@@ -278,8 +278,8 @@ public class AppealServiceTest {
         // 2. Verify trust NOT compensated
         verify(trustCalculatorService, never()).compensateFalsePositive(anyLong(), anyString(), anyString(), anyDouble(), anyString());
 
-        // 3. Verify moderation_event updated
-        verify(jdbcTemplate).update(contains("UPDATE moderation_event SET lifecycle_status = 'UPHELD_ON_APPEAL' WHERE id = ?"), eq(eventId));
+        // 3. Verify append-only uphold event inserted into moderation_event
+        verify(jdbcTemplate).update(contains("INSERT INTO moderation_event"), eq("tenant1"), eq(42L), eq(101L), anyString(), anyString(), eq("UPHELD"), eq("APPEAL_UPHELD"), eq(eventId), eq("UPHELD_ON_APPEAL"), eq(appealId));
     }
 
     @Test

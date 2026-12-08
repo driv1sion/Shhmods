@@ -1,36 +1,20 @@
 # Trust and Decay Model
 
-Shhmods abandons traditional point-based reputation systems in favor of **Temporal Trust Decay**.
-
-In most platforms, if a user is penalized for spamming, an admin has to manually unban them, or a cron job has to run every night to increment their score. Shhmods handles this mathematically on the fly.
+Shhmods abandons single-number point reputation systems in favor of **Compartmentalized Behavioral Trust with Exponential Penalty Decay**.
 
 ## Trust Compartmentalization
-Trust isn't a single number. A user might be a wonderful, engaging community member who occasionally posts links that look like spam. Therefore, trust is divided into strict compartments:
-*   **SPAM:** Posting repetitive links, extreme burst rates, or identical hashes.
-*   **HARASSMENT:** Using banned keywords, toxic behavior, or targeted attacks.
-*   **COORDINATION:** Participating in botnets, swarm reporting, or brigading.
+Trust is tracked independently on a unified `[0.0, 1.0]` scale across compartments in `user_trust_snapshot` (`TrustDimension.java`):
+* **SPAM:** Posting repetitive links, extreme burst rates, or identical hashes.
+* **HARASSMENT:** Using banned keywords, toxic behavior, or targeted attacks.
+* **COORDINATION:** Participating in coordinated bursts or brigading.
 
-Every user effectively starts with a score of `100.0` in each compartment.
+## Evidence-Volume Uncertainty Gating
+Each compartment tracks positive observations ($\alpha \ge 1.0$) and exponentially decayed infraction weight ($\beta \ge 0.0$):
 
-## The Append-Only Ledger
-When a user commits a violation, the Decision Engine does not overwrite their score. Instead, it issues a **Trust Event**.
+$$\text{Score} = \frac{\alpha}{\alpha + \beta}, \quad \text{Confidence} = 1 - \frac{1}{\sqrt{\alpha + \beta + 1}}$$
 
-A Trust Event is a permanent record consisting of:
-1.  **Compartment:** e.g., SPAM
-2.  **Penalty:** e.g., 25.0 points
-3.  **Decay Rate:** e.g., 0.0000005 (determines the half-life of the penalty)
-4.  **Timestamp:** The exact moment the violation occurred.
+- `Confidence` is an evidence-volume saturation heuristic (not a calibrated posterior probability) used to distinguish brand-new low-information accounts ($\text{confidence} < 0.35$) from confirmed repeat offenders.
+- **Asymmetric Privilege Gating:** Penalties decay exponentially over time ($W(t) = \beta \cdot e^{-\lambda \Delta t}$), but bypassing URL review requires sustained positive interactions ($\alpha \ge 8$), preventing abusive accounts from recovering sensitive privileges simply by idling.
 
-## Continuous Exponential Decay
-When the system needs to know a user's score, it calculates it in real-time using a PostgreSQL view. The formula applies exponential decay to all historical penalties based on the time elapsed since the infraction:
-
-```sql
-GREATEST(0.0, 100.0 - SUM( penalty * exp(-decay_rate * seconds_elapsed) ))
-```
-
-### What does this mean in practice?
-*   **Immediate Consequence:** If a user is penalized 30 points, their effective trust drops to 70 instantly.
-*   **Gradual Forgiveness:** As seconds tick by, the `exp()` function naturally shrinks that 30-point penalty. A week later, it might only weigh 15 points. A month later, it might weigh 1 point.
-*   **Permanent Scars:** If a user commits a horrific violation, an admin can issue a penalty with a `decay_rate` of `0`. This means the penalty never shrinks; the scar is permanent.
-
-Because it calculates continuously, a user who is temporarily restricted will automatically regain their privileges the moment their decayed score crosses the threshold, without any batch jobs or admin intervention.
+## Append-Only Trust Events & Appeals
+Infractions and reversals are recorded in `trust_event`. When a moderator overturns an enforcement action on appeal, the original infraction is marked `is_contested = TRUE` and a compensating reversal observation is applied via `TrustCalculatorService.compensateFalsePositive()`.

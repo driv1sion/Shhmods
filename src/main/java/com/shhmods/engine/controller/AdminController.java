@@ -9,6 +9,7 @@ import com.shhmods.engine.simulation.PolicyConfig;
 import com.shhmods.engine.simulation.PolicySimulationService;
 import com.shhmods.engine.simulation.SimulationResult;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -37,6 +38,7 @@ public class AdminController {
     private final CoordinationEngine coordinationEngine;
     private final AppealService appealService;
 
+    @Autowired
     public AdminController(JdbcTemplate jdbcTemplate,
                            ObjectMapper objectMapper,
                            com.shhmods.engine.ml.OnnxClassifierService onnxClassifierService,
@@ -97,7 +99,7 @@ public class AdminController {
                 id::text AS audit_id,
                 decision AS action_type,
                 signals::text AS reference_type,
-                normalized_text AS action_details,
+                COALESCE(normalized_text, event_type || ' [' || content_hash || ']') AS action_details,
                 'DECISION_ENGINE' AS actor_type,
                 user_id::text AS reference_id,
                 to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS action_timestamp
@@ -257,9 +259,9 @@ public class AdminController {
     @PostMapping("/coordination/analyse")
     public ResponseEntity<?> triggerCoordinationAnalysis(
             @RequestParam(value = "tenant_id", defaultValue = "GLOBAL") String tenantId) {
-        coordinationEngine.runAnalysis();
+        coordinationEngine.runAnalysisForTenant(tenantId);
         return ResponseEntity.ok(Map.of("status", "SUCCESS",
-            "message", "Coordination analysis triggered"));
+            "message", "Coordination analysis triggered for tenant " + tenantId));
     }
 
     // ── Appeal Resolution Workflow ───────────────────────────────────────────────

@@ -7,6 +7,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -33,6 +34,7 @@ public class ShhmodsMetrics {
     private final com.shhmods.engine.coordination.CoordinationEngine coordinationEngine;
     private final AtomicLong lastCoordinationAnalysisEpoch = new AtomicLong(System.currentTimeMillis());
 
+    @Autowired
     public ShhmodsMetrics(MeterRegistry meterRegistry, JdbcTemplate jdbcTemplate,
                           com.shhmods.engine.coordination.CoordinationEngine coordinationEngine) {
         this.meterRegistry = meterRegistry;

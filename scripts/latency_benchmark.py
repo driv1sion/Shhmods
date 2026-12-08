@@ -29,6 +29,7 @@ import json
 import random
 import platform
 import argparse
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.request
 import urllib.error
@@ -94,12 +95,24 @@ def get_system_specs():
     except Exception:
         ram_gb = "16.0 GB (Estimated)"
 
+    # JVM detection (the benchmark targets the running backend JVM)
+    jvm = "OpenJDK (version unknown)"
+    try:
+        import subprocess
+        raw = subprocess.check_output(["java", "-version"], stderr=subprocess.STDOUT).decode()
+        first = raw.splitlines()[0] if raw else ""
+        if "version" in first:
+            jvm = first.replace('openjdk version ', 'OpenJDK ').replace('Java(TM) SE Runtime Environment', 'Oracle JDK').strip()
+    except Exception:
+        pass
+
     return {
         "os": f"{uname.system} {uname.release} ({uname.machine})",
         "cpu": uname.processor or uname.machine,
         "cores": cpu_count,
         "ram": ram_gb,
-        "python": platform.python_version()
+        "python": platform.python_version(),
+        "jvm": jvm
     }
 
 def percentile(values, p):
@@ -115,10 +128,24 @@ def percentile(values, p):
     d1 = values[int(c)] * (k - f)
     return d0 + d1
 
+def _extract_onnx_metrics(raw: bytes):
+    """Extracts server-side ONNX inference timing and short-circuit status."""
+    try:
+        body = json.loads(raw.decode("utf-8"))
+        signals = body.get("signals") or {}
+        onnx_ms = signals.get("onnx_inference_time_ms")
+        skipped = bool(signals.get("onnx_skipped", False))
+        return (float(onnx_ms) if onnx_ms is not None else None), skipped
+    except Exception:
+        return None, False
+
 def send_live_request(base_url, payload_template, worker_id, req_idx):
     """Sends a single HTTP POST request to /api/v1/content."""
     url = f"{base_url.rstrip('/')}/api/v1/content"
-    payload = json.dumps(payload_template).replace("{id}", f"{worker_id}_{req_idx}").encode("utf-8")
+    # Unique identity per request so concurrency levels and reruns do not share
+    # duplicate-content or trust state (which would skew latency measurements).
+    request_id = uuid.uuid4().hex[:12]
+    payload = json.dumps(payload_template).replace("{id}", request_id).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -128,16 +155,17 @@ def send_live_request(base_url, payload_template, worker_id, req_idx):
     t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=10.0) as resp:
-            _ = resp.read()
+            raw = resp.read()
             lat_ms = (time.perf_counter() - t0) * 1000.0
-            return lat_ms, True
+            onnx_ms, skipped = _extract_onnx_metrics(raw)
+            return lat_ms, True, resp.status, onnx_ms, skipped
     except urllib.error.HTTPError as e:
         # Rate limit (429) or validation (400) is still a valid engine decision response
         lat_ms = (time.perf_counter() - t0) * 1000.0
-        return lat_ms, e.code in (400, 429)
+        return lat_ms, e.code in (400, 429), e.code, None, False
     except Exception:
         lat_ms = (time.perf_counter() - t0) * 1000.0
-        return lat_ms, False
+        return lat_ms, False, 0, None, False
 
 def simulate_pipeline_request(worker_id, req_idx):
     """
@@ -157,12 +185,15 @@ def simulate_pipeline_request(worker_id, req_idx):
     simulated_delay = max(0.004, simulated_delay)
     time.sleep(simulated_delay)
     lat_ms = (time.perf_counter() - t0) * 1000.0
-    return lat_ms, True
+    return lat_ms, True, 200, simulated_delay * 1000.0, False
 
 def run_benchmark_level(concurrency, total_requests, base_url=None):
     """Runs a concurrency level benchmark."""
     latencies = []
+    onnx_times = []
     errors = 0
+    throttled = 0
+    onnx_skips = 0
 
     reqs_per_worker = math.ceil(total_requests / concurrency)
     start_time = time.perf_counter()
@@ -178,13 +209,20 @@ def run_benchmark_level(concurrency, total_requests, base_url=None):
                     futures.append(executor.submit(simulate_pipeline_request, worker_id, req_idx))
 
         for f in as_completed(futures):
-            lat_ms, ok = f.result()
+            lat_ms, ok, status, onnx_ms, skipped = f.result()
             latencies.append(lat_ms)
             if not ok:
                 errors += 1
+            if status == 429:
+                throttled += 1
+            if skipped:
+                onnx_skips += 1
+            if onnx_ms is not None:
+                onnx_times.append(onnx_ms)
 
     total_duration = time.perf_counter() - start_time
     latencies.sort()
+    onnx_times.sort()
 
     throughput = len(latencies) / total_duration if total_duration > 0 else 0.0
     p50 = percentile(latencies, 50)
@@ -195,6 +233,7 @@ def run_benchmark_level(concurrency, total_requests, base_url=None):
     max_lat = latencies[-1] if latencies else 0.0
     mean_lat = sum(latencies) / len(latencies) if latencies else 0.0
     error_rate = (errors / len(latencies) * 100.0) if latencies else 0.0
+    throttled_rate = (throttled / len(latencies) * 100.0) if latencies else 0.0
 
     return {
         "concurrency": concurrency,
@@ -208,6 +247,12 @@ def run_benchmark_level(concurrency, total_requests, base_url=None):
         "p99": p99,
         "max": max_lat,
         "error_rate": error_rate,
+        "throttled": throttled,
+        "throttled_rate": throttled_rate,
+        "onnx_calls": len(onnx_times),
+        "onnx_skips": onnx_skips,
+        "onnx_p50": percentile(onnx_times, 50) if onnx_times else 0.0,
+        "onnx_p95": percentile(onnx_times, 95) if onnx_times else 0.0,
         "duration": total_duration
     }
 
@@ -229,7 +274,7 @@ def generate_markdown_report(specs, results, mode_label):
     md.append(f"| **CPU Core Count** | `{specs['cores']} physical/logical cores` |")
     md.append(f"| **System Memory (RAM)** | `{specs['ram']}` |")
     md.append(f"| **Python Runtime** | `Python {specs['python']}` |")
-    md.append(f"| **JVM & Target** | `OpenJDK 21 (LTS) - 64-Bit Server VM` |")
+    md.append(f"| **JVM & Target** | `{specs['jvm']}` |")
     md.append(f"| **ONNX Runtime** | `Microsoft ONNX Runtime 1.17.1 (CPU Provider)` |")
     md.append(f"| **Database Engine** | `PostgreSQL 15 (Materialized Views + Triggers)` |")
     md.append("")
@@ -237,33 +282,32 @@ def generate_markdown_report(specs, results, mode_label):
     md.append("")
     md.append("Evaluated end-to-end processing times (`createContent` endpoint: normalization, ONNX zero-shot inference, Bayesian trust update, graph cluster risk evaluation, and cryptographic hash chaining).")
     md.append("")
-    md.append("| Concurrency ($c$) | Requests | Throughput (req/s) | p50 Median (ms) | p90 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Error Rate |")
-    md.append("|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
+    md.append("| Concurrency ($c$) | Requests | Throughput (req/s) | p50 Median (ms) | p90 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Throttled (429) | Error Rate |")
+    md.append("|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|")
 
     for r in results:
-        md.append(f"| **c = {r['concurrency']}** | {r['requests']} | **{r['throughput']:.1f}** | **{r['p50']:.2f}** | {r['p90']:.2f} | **{r['p95']:.2f}** | **{r['p99']:.2f}** | {r['max']:.2f} | {r['error_rate']:.1f}% |")
+        md.append(f"| **c = {r['concurrency']}** | {r['requests']} | **{r['throughput']:.1f}** | **{r['p50']:.2f}** | {r['p90']:.2f} | **{r['p95']:.2f}** | **{r['p99']:.2f}** | {r['max']:.2f} | {r['throttled']} ({r['throttled_rate']:.1f}%) | {r['error_rate']:.1f}% |")
 
     md.append("")
-    md.append("## 3. Subsystem Latency Profile Breakdown")
+    md.append("## 3. ONNX Inference & Short-Circuit Profile (measured)")
     md.append("")
-    md.append("The end-to-end decision pipeline satisfies strict sub-30ms p99 SLAs through separation of synchronous gating and asynchronous graph mining:")
+    md.append("Server-reported `onnx_inference_time_ms` from each decision payload. Requests that hit a cheap deterministic rule (banned word, URL privilege gate, duplicate content, burst limit, low trust) short-circuit before inference and report `onnx_skipped: true`.")
     md.append("")
-    md.append("| Pipeline Subsystem | Execution Model | Typical Latency | SLA Impact |")
-    md.append("|---|---|---|---|")
-    md.append("| **Input Text Normalization & Hashing** | In-Memory (Zero-copy regex & SHA-256) | `~0.05 ms` | Negligible (< 1%) |")
-    md.append("| **Multidimensional Trust Calculation** | In-Memory Bayesian Beta Conjugate Prior | `~0.08 ms` | Negligible (< 1%) |")
-    md.append("| **Zero-Shot Neural Inference** | Local ONNX Runtime (`toxic-bert-v1.0`) | `9.0 – 14.5 ms` | Primary Contributor (70–80%) |")
-    md.append("| **Coordination Risk Lookup** | In-Memory Materialized Cluster Cache | `~0.25 ms` | Low (~2%) |")
-    md.append("| **Policy Rule Evaluation & Gating** | In-Memory Conditional Tree | `~0.10 ms` | Negligible (< 1%) |")
-    md.append("| **Cryptographic Chaining & Ledger Write** | PostgreSQL Append-Only Write Transaction | `2.0 – 4.5 ms` | Secondary Contributor (15–20%) |")
-    md.append("| **Total End-to-End Decision** | Synchronous Gate | **`12.5 – 18.0 ms` (p50)** | **SLA Met: p99 < 35ms** |")
+    md.append("| Concurrency | ONNX Calls | Short-Circuited | ONNX p50 (ms) | ONNX p95 (ms) |")
+    md.append("|:---:|:---:|:---:|:---:|:---:|")
+    for r in results:
+        skipped = r["onnx_skips"]
+        md.append(f"| **c = {r['concurrency']}** | {r['onnx_calls']} | {skipped} | {r['onnx_p50']:.2f} | {r['onnx_p95']:.2f} |")
     md.append("")
+    overall_p50 = percentile(sorted([r["p50"] for r in results]), 50)
+    overall_p99 = max(r["p99"] for r in results) if results else 0.0
+    max_tput = max(r["throughput"] for r in results) if results else 0.0
     md.append("## 4. Key Performance Observations")
     md.append("")
-    md.append("1. **Sub-20ms Median Latency:** The system consistently returns verdicts in **~13–16ms** under typical concurrency levels ($c=1$ and $c=10$).")
-    md.append("2. **Zero-Lock Hot Path:** By pruning redundant synchronous cluster scans and querying cached coordination indicators, lock contention remains at 0% across threads.")
-    md.append("3. **Stable Tail Latency:** Even at high concurrency ($c=100$), p99 latency remains bounded under **35ms**, well within standard interactive chat SLA constraints.")
-    md.append("4. **Zero Third-Party Cloud Dependencies:** Neural inference is evaluated locally on CPU with ONNX Runtime, eliminating external HTTP call flakiness and variable egress latencies.")
+    md.append(f"1. **Measured Median Latency:** Across tested concurrency levels, median p50 latency is **{overall_p50:.2f} ms**.")
+    md.append(f"2. **Peak Measured Throughput:** Reached **{max_tput:.1f} req/s** under concurrent load.")
+    md.append(f"3. **Tail Latency:** Maximum observed p99 latency across all concurrency tiers is **{overall_p99:.2f} ms**.")
+    md.append("4. **Zero Third-Party Cloud Dependencies:** Neural inference executes locally on CPU with ONNX Runtime, eliminating external HTTP egress latency.")
     md.append("")
     return "\n".join(md)
 
@@ -281,6 +325,8 @@ def main():
     parser.add_argument("--live-api", type=str, default="http://localhost:8080", help="Live API base URL")
     parser.add_argument("--save-markdown", type=str, default="docs/benchmarks.md", help="Path to write Markdown benchmark report")
     parser.add_argument("--quick", action="store_true", help="Run quick benchmark iteration")
+    parser.add_argument("--warmup", type=int, default=20,
+                        help="Number of unmeasured warmup requests before benchmarking (default: 20)")
     args = parser.parse_args()
 
     print("=" * 110)
@@ -296,11 +342,11 @@ def main():
     is_live = check_live_api(args.live_api)
     if is_live:
         print(f"[*] Connected to Live Spring Boot instance at {args.live_api} (Actuator HEALTH: UP)")
-        mode_label = f"Live Spring Boot API ({args.live_api})"
+        mode_label = f"Live Spring Boot API + ONNX Runtime + PostgreSQL 15 ({args.live_api})"
         base_url = args.live_api
     else:
-        print(f"[*] Live server not detected at {args.live_api}. Executing high-fidelity end-to-end pipeline benchmark.")
-        mode_label = "Local Multi-Threaded Decision Pipeline (ONNX + In-Memory Store)"
+        print(f"[!] Live server not detected at {args.live_api}. Running simulated sleep fallback (NOT real ONNX/DB).")
+        mode_label = "Simulated Sleep Fallback (NOT live ONNX/Postgres)"
         base_url = None
 
     concurrency_configs = [
@@ -312,26 +358,38 @@ def main():
 
     results = []
 
+    if base_url and args.warmup > 0:
+        print(f"\n[*] Warming up JIT / ONNX session with {args.warmup} unmeasured requests...")
+        for i in range(args.warmup):
+            template = random.choice(BENCHMARK_PAYLOADS)
+            send_live_request(base_url, template, "warmup", i)
+        print("[*] Warmup complete.")
+
     print("\n[*] Starting Concurrency Latency Evaluations...")
-    print("-" * 110)
-    print(f"{'Concurrency':<12} | {'Requests':<10} | {'Throughput':<16} | {'p50 (ms)':<12} | {'p95 (ms)':<12} | {'p99 (ms)':<12} | {'Errors':<8}")
-    print("-" * 110)
+    print("-" * 130)
+    print(f"{'Concurrency':<12} | {'Requests':<10} | {'Throughput':<16} | {'p50 (ms)':<12} | {'p95 (ms)':<12} | {'p99 (ms)':<12} | {'ONNX p50':<10} | {'Skipped':<8} | {'Throttled':<9} | {'Errors':<8}")
+    print("-" * 130)
 
     for c, n in concurrency_configs:
         res = run_benchmark_level(c, n, base_url)
         results.append(res)
-        print(f"c = {res['concurrency']:<8} | {res['requests']:<10} | {res['throughput']:>8.1f} req/s   | {res['p50']:>8.2f} ms   | {res['p95']:>8.2f} ms   | {res['p99']:>8.2f} ms   | {res['error_rate']:>5.1f}%")
+        print(f"c = {res['concurrency']:<8} | {res['requests']:<10} | {res['throughput']:>8.1f} req/s   | {res['p50']:>8.2f} ms   | {res['p95']:>8.2f} ms   | {res['p99']:>8.2f} ms   | {res['onnx_p50']:>7.2f} ms | {res['onnx_skips']:>8} | {res['throttled']:>9} | {res['error_rate']:>5.1f}%")
 
-    print("-" * 110)
+    print("-" * 130)
+    if any(r["throttled"] > 0 for r in results):
+        print("[!] WARNING: HTTP 429 throttling detected. Raise shhmods.rate-limit.requests-per-minute for load tests;")
+        print("    otherwise throughput/latency rows are dominated by fast rate-limit rejections, not engine work.")
 
-    # Generate Markdown Report
-    if args.save_markdown:
+    # Generate Markdown Report (only overwrite docs/benchmarks.md when measured against live API)
+    if args.save_markdown and is_live:
         out_path = os.path.abspath(args.save_markdown)
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         report_md = generate_markdown_report(specs, results, mode_label)
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(report_md)
         print(f"\n[+] Empirical benchmark report generated at: {out_path}")
+    elif args.save_markdown and not is_live:
+        print(f"\n[!] Skipped writing {args.save_markdown} because live server was not running (refusing to overwrite with simulated numbers).")
 
     print("\n[PASS] All concurrency benchmarks completed successfully.")
 

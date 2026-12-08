@@ -7,6 +7,7 @@ import com.shhmods.engine.dto.DecisionResult;
 import com.shhmods.engine.dto.ModerationDecision;
 import com.shhmods.engine.dto.ModerationResponse;
 import com.shhmods.engine.ml.OnnxClassifierService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -30,6 +31,7 @@ public class ContentService {
     private final com.shhmods.engine.trust.TrustCalculatorService trustCalculatorService;
     private final com.shhmods.engine.metrics.ShhmodsMetrics shhmodsMetrics;
 
+    @Autowired
     public ContentService(JdbcTemplate jdbcTemplate, 
                           OnnxClassifierService onnxClassifierService, 
                           DecisionEngine decisionEngine, 
@@ -103,12 +105,10 @@ public class ContentService {
         // 3. Hash Content
         String contentHash = computeSha256(request.getContentText().toLowerCase().replaceAll("[\\s\\p{Punct}]", ""));
 
-        // 4. AI Classifier - EXECUTED OUTSIDE DB TRANSACTION
-        com.shhmods.engine.ml.ToxicityResult toxicityResult = onnxClassifierService.classify(request.getContentText());
-
-        // 5. Decision Engine Evaluation - EXECUTED OUTSIDE DB WRITE TRANSACTION
+        // 4 & 5. Decision Engine Evaluation with lazy ONNX inference (cheap rules short-circuit first)
         long startNanos = System.nanoTime();
-        DecisionResult result = decisionEngine.evaluate(request, userId, contentHash, toxicityResult);
+        DecisionResult result = decisionEngine.evaluate(request, userId, contentHash,
+            () -> onnxClassifierService.classify(request.getContentText()));
         long durationNanos = System.nanoTime() - startNanos;
         if (shhmodsMetrics != null) {
             shhmodsMetrics.recordDecision(result.getDecision(), durationNanos);
@@ -121,12 +121,12 @@ public class ContentService {
             Long contentId = null;
             if (result.getDecision() != ModerationDecision.THROTTLE && result.getDecision() != ModerationDecision.RATE_LIMIT) {
                 String contentSql = """
-                    INSERT INTO content (tenant_id, user_id, content_text, content_type, content_hash, is_visible)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO content (tenant_id, user_id, content_text, content_type, content_hash, is_visible, target_external_user_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     RETURNING content_id
                     """;
                 contentId = jdbcTemplate.queryForObject(contentSql, Long.class,
-                    request.getTenantId(), userId, request.getContentText(), request.getContentType(), contentHash, isVisible);
+                    request.getTenantId(), userId, request.getContentText(), request.getContentType(), contentHash, isVisible, request.getTargetUserId());
             }
 
             // 6.1 Cryptographic Hash Chaining on moderation_event
@@ -148,15 +148,15 @@ public class ContentService {
                 + result.getPolicyVersion() + ":" + result.getDecision().name() + ":" + signalsJson;
             String eventHash = computeSha256(hashInput);
 
-            // 6.2 Record to Ledger (moderation_event)
+            // 6.2 Record to Ledger (moderation_event) — store content_id & content_hash only (no raw text for GDPR redaction)
             String ledgerSql = """
-                INSERT INTO moderation_event (tenant_id, user_id, content_hash, normalized_text, signals, policy_version, decision, prev_event_hash, event_hash)
-                VALUES (?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?)
+                INSERT INTO moderation_event (tenant_id, user_id, content_id, content_hash, normalized_text, signals, policy_version, decision, prev_event_hash, event_hash, event_type)
+                VALUES (?, ?, ?, ?, NULL, ?::jsonb, ?, ?, ?, ?, 'DECISION_MADE')
                 RETURNING id
                 """;
                 
             Object eventId = jdbcTemplate.queryForObject(ledgerSql, Object.class, 
-                request.getTenantId(), userId, contentHash, result.getNormalizedText(), signalsJson, 
+                request.getTenantId(), userId, contentId, contentHash, signalsJson,
                 result.getPolicyVersion(), result.getDecision().name(), prevHash, eventHash);
 
             // 6.3 Record Multidimensional Trust updates
@@ -211,7 +211,12 @@ public class ContentService {
                 result.getSignals(),
                 eventId != null ? eventId.toString() : null,
                 false,
-                Instant.now().toString()
+                Instant.now().toString(),
+                result.getPolicyVersion(),
+                result.getTriggeredRules(),
+                result.isReversible(),
+                result.isAppealEligible(),
+                result.getConfidenceReason()
             );
 
             // 6.7 Persist Idempotency Record

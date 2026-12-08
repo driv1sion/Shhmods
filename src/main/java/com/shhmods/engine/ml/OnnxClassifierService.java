@@ -71,7 +71,9 @@ public class OnnxClassifierService {
 
             this.env = OrtEnvironment.getEnvironment("shhmods-ml");
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT);
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            opts.setIntraOpNumThreads(2);
+            opts.setInterOpNumThreads(1);
 
             // Copy resource to a temporary file if needed, or load bytes
             byte[] modelBytes;
@@ -102,11 +104,12 @@ public class OnnxClassifierService {
         long startTime = System.currentTimeMillis();
 
         try {
-            BertTokenizer.TokenizedInput tokenized = tokenizer.tokenize(text, MAX_SEQUENCE_LENGTH);
+            BertTokenizer.TokenizedInput tokenized = tokenizer.tokenizeDynamic(text, MAX_SEQUENCE_LENGTH);
+            int seqLen = tokenized.inputIds().length;
 
-            long[][] inputIdsArray = new long[1][MAX_SEQUENCE_LENGTH];
-            long[][] attentionMaskArray = new long[1][MAX_SEQUENCE_LENGTH];
-            long[][] tokenTypeIdsArray = new long[1][MAX_SEQUENCE_LENGTH];
+            long[][] inputIdsArray = new long[1][seqLen];
+            long[][] attentionMaskArray = new long[1][seqLen];
+            long[][] tokenTypeIdsArray = new long[1][seqLen];
 
             inputIdsArray[0] = tokenized.inputIds();
             attentionMaskArray[0] = tokenized.attentionMask();

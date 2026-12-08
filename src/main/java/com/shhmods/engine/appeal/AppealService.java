@@ -94,14 +94,10 @@ public class AppealService {
             // Mark content appeal status
             jdbcTemplate.update("UPDATE content SET appeal_status = 'PENDING_APPEAL' WHERE content_id = ?", contentId);
 
-            // Mark moderation_event lifecycle status (non-destructive update permitted by trigger)
+            // Record append-only appeal submission event in moderation_event ledger
             if (moderationEventId != null) {
-                try {
-                    jdbcTemplate.update("UPDATE moderation_event SET lifecycle_status = 'APPEALED', appeal_id = ? WHERE id = ?",
-                        appealId, moderationEventId);
-                } catch (DataAccessException e) {
-                    logger.warn("Could not link moderation_event to appeal: {}", e.getMessage());
-                }
+                appendLedgerLifecycleEvent(tenantId, authorUserId, contentId, contentHash,
+                    moderationEventId, appealId, "APPEAL_SUBMITTED", "APPEALED", "APPEALED");
             }
 
             // Append to audit log
@@ -271,15 +267,10 @@ public class AppealService {
                 // 3. Compensating trust event to neutralize wrongful penalties
                 compensatingWeight = compensateAndNeutralizeTrust(userId, tenantId, appealId);
 
-                // 4. Update moderation_event lifecycle status
+                // 4. Append compensating overturn event to immutable moderation_event ledger
                 if (moderationEventId != null) {
-                    try {
-                        jdbcTemplate.update(
-                            "UPDATE moderation_event SET lifecycle_status = 'OVERTURNED_ON_APPEAL' WHERE id = ?",
-                            moderationEventId);
-                    } catch (DataAccessException e) {
-                        logger.warn("Could not update moderation_event lifecycle: {}", e.getMessage());
-                    }
+                    appendLedgerLifecycleEvent(tenantId, userId, contentId, null,
+                        moderationEventId, appealId, "APPEAL_OVERTURNED", "OVERTURNED_ON_APPEAL", "ALLOW");
                 }
 
                 // 5. Update appeal record
@@ -310,13 +301,8 @@ public class AppealService {
                 jdbcTemplate.update("UPDATE content SET appeal_status = 'UPHELD' WHERE content_id = ?", contentId);
 
                 if (moderationEventId != null) {
-                    try {
-                        jdbcTemplate.update(
-                            "UPDATE moderation_event SET lifecycle_status = 'UPHELD_ON_APPEAL' WHERE id = ?",
-                            moderationEventId);
-                    } catch (DataAccessException e) {
-                        logger.warn("Could not update moderation_event lifecycle: {}", e.getMessage());
-                    }
+                    appendLedgerLifecycleEvent(tenantId, userId, contentId, null,
+                        moderationEventId, appealId, "APPEAL_UPHELD", "UPHELD_ON_APPEAL", "UPHELD");
                 }
 
                 jdbcTemplate.update("""
@@ -394,6 +380,30 @@ public class AppealService {
         } catch (Exception e) {
             logger.warn("Could not compensate trust for user {}: {}", userId, e.getMessage());
             return 0.0;
+        }
+    }
+
+    private void appendLedgerLifecycleEvent(String tenantId, Long userId, Long contentId, String contentHash,
+                                            UUID parentEventId, UUID appealId, String eventType,
+                                            String lifecycleStatus, String decision) {
+        try {
+            String effectiveHash = contentHash != null ? contentHash : ("appeal:" + appealId);
+            String signalsJson = objectMapper.writeValueAsString(Map.of(
+                "parent_event_id", parentEventId.toString(),
+                "appeal_id", appealId.toString(),
+                "event_type", eventType,
+                "lifecycle_status", lifecycleStatus
+            ));
+            jdbcTemplate.update("""
+                INSERT INTO moderation_event
+                  (tenant_id, user_id, content_id, content_hash, normalized_text, signals,
+                   policy_version, decision, event_type, parent_event_id, lifecycle_status, appeal_id)
+                VALUES (?, ?, ?, ?, NULL, ?::jsonb, 1, ?, ?, ?, ?, ?)
+                """,
+                tenantId, userId, contentId, effectiveHash, signalsJson,
+                decision, eventType, parentEventId, lifecycleStatus, appealId);
+        } catch (Exception e) {
+            logger.warn("Could not append {} event to moderation_event ledger: {}", eventType, e.getMessage());
         }
     }
 

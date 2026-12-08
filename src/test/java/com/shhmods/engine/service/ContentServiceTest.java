@@ -106,23 +106,23 @@ public class ContentServiceTest {
                 .thenReturn(101L);
 
         // 3. ML Classifier
-        when(onnxClassifierService.classify(anyString())).thenReturn(ToxicityResult.safe());
+        org.mockito.Mockito.lenient().when(onnxClassifierService.classify(anyString())).thenReturn(ToxicityResult.safe());
 
-        // 4. Decision Engine
+        // 4. Decision Engine (lazy ONNX supplier)
         DecisionResult mockResult = new DecisionResult(ModerationDecision.ALLOW, "Passed all checks", Map.of("burst_1m", 0), 1, "hello world");
-        when(decisionEngine.evaluate(eq(request), eq(101L), anyString(), any(ToxicityResult.class))).thenReturn(mockResult);
+        when(decisionEngine.evaluate(eq(request), eq(101L), anyString(), any(java.util.function.Supplier.class))).thenReturn(mockResult);
 
         // 5. Content Insert
-        when(jdbcTemplate.queryForObject(contains("INSERT INTO content"), eq(Long.class), any(), any(), any(), any(), any(), any()))
+        when(jdbcTemplate.queryForObject(contains("INSERT INTO content"), eq(Long.class), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(999L);
 
         // 6. Previous hash query returns genesis or earlier hash
         when(jdbcTemplate.query(contains("SELECT event_hash FROM moderation_event"), any(RowMapper.class), eq("test_tenant")))
                 .thenReturn(List.of("PREV_HASH_1234567890"));
 
-        // 7. Ledger insert
+        // 7. Ledger insert (GDPR-safe: content_id + content_hash, no raw normalized_text)
         when(jdbcTemplate.queryForObject(contains("INSERT INTO moderation_event"), eq(Object.class),
-                eq("test_tenant"), eq(101L), anyString(), anyString(), anyString(), eq(1), eq("ALLOW"),
+                eq("test_tenant"), eq(101L), eq(999L), anyString(), anyString(), eq(1), eq("ALLOW"),
                 eq("PREV_HASH_1234567890"), anyString()))
                 .thenReturn("evt-uuid-555");
 
@@ -162,13 +162,13 @@ public class ContentServiceTest {
                 .thenReturn(List.of());
         when(jdbcTemplate.queryForObject(contains("users"), eq(Long.class), any(), any(), any(), any()))
                 .thenReturn(202L);
-        when(onnxClassifierService.classify(anyString())).thenReturn(ToxicityResult.safe());
+        org.mockito.Mockito.lenient().when(onnxClassifierService.classify(anyString())).thenReturn(ToxicityResult.safe());
 
         DecisionResult penalizedResult = new DecisionResult(ModerationDecision.REVIEW, "Suspicious URL", Map.of(), 1, "buy cheap crypto")
                 .withTrustPenalty("SPAM", 15.0, 0.000001);
-        when(decisionEngine.evaluate(eq(request), eq(202L), anyString(), any(ToxicityResult.class))).thenReturn(penalizedResult);
+        when(decisionEngine.evaluate(eq(request), eq(202L), anyString(), any(java.util.function.Supplier.class))).thenReturn(penalizedResult);
 
-        when(jdbcTemplate.queryForObject(contains("INSERT INTO content"), eq(Long.class), any(), any(), any(), any(), any(), any()))
+        when(jdbcTemplate.queryForObject(contains("INSERT INTO content"), eq(Long.class), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(1001L);
         when(jdbcTemplate.queryForObject(contains("INSERT INTO moderation_event"), eq(Object.class), any(), any(), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn("evt-review-1");
@@ -196,13 +196,13 @@ public class ContentServiceTest {
                 .thenReturn(List.of());
         when(jdbcTemplate.queryForObject(contains("users"), eq(Long.class), any(), any(), any(), any()))
                 .thenReturn(303L);
-        when(onnxClassifierService.classify(anyString())).thenReturn(ToxicityResult.safe());
+        org.mockito.Mockito.lenient().when(onnxClassifierService.classify(anyString())).thenReturn(ToxicityResult.safe());
 
         DecisionResult cleanResult = new DecisionResult(ModerationDecision.ALLOW, "Passed all checks", Map.of(), 1, "constructive feedback")
                 .withPositiveObservation(1.0);
-        when(decisionEngine.evaluate(eq(request), eq(303L), anyString(), any(ToxicityResult.class))).thenReturn(cleanResult);
+        when(decisionEngine.evaluate(eq(request), eq(303L), anyString(), any(java.util.function.Supplier.class))).thenReturn(cleanResult);
 
-        when(jdbcTemplate.queryForObject(contains("INSERT INTO content"), eq(Long.class), any(), any(), any(), any(), any(), any()))
+        when(jdbcTemplate.queryForObject(contains("INSERT INTO content"), eq(Long.class), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn(1002L);
         when(jdbcTemplate.queryForObject(contains("INSERT INTO moderation_event"), eq(Object.class), any(), any(), any(), any(), any(), any(), any(), any(), any()))
                 .thenReturn("evt-allow-2");

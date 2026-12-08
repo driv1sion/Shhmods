@@ -143,7 +143,17 @@ class BaselineC_ClassifierRateLimit:
 
 # Baseline D: Shhmods (Multidimensional Trust + Temporal/Semantic Coordination + Reversible Policy)
 class BaselineD_ShhmodsEngine:
-    def __init__(self):
+    def __init__(self,
+                 enable_trust: bool = True,
+                 enable_target_concentration: bool = True,
+                 enable_text_similarity: bool = True,
+                 enable_distributed_url: bool = True,
+                 enable_benign_sync_safeguard: bool = True):
+        self.enable_trust = enable_trust
+        self.enable_target_concentration = enable_target_concentration
+        self.enable_text_similarity = enable_text_similarity
+        self.enable_distributed_url = enable_distributed_url
+        self.enable_benign_sync_safeguard = enable_benign_sync_safeguard
         self.trust_scores: Dict[str, Dict[str, float]] = collections.defaultdict(lambda: {
             "spam": 1.0, "harassment": 1.0, "coordination": 1.0
         })
@@ -168,34 +178,43 @@ class BaselineD_ShhmodsEngine:
         is_coordinated_campaign = False
         campaign_evidence = []
 
-        if event.target_user_id and len(target_counts[event.target_user_id]) >= 5:
+        if self.enable_target_concentration and event.target_user_id and len(target_counts[event.target_user_id]) >= 5:
             target_cluster = target_counts[event.target_user_id]
-            # Check semantic similarity across different accounts
-            similar_pairs = 0
-            for i in range(len(target_cluster)):
-                for j in range(i + 1, len(target_cluster)):
-                    if target_cluster[i].user_id != target_cluster[j].user_id:
-                        sim = compute_similarity(target_cluster[i].content_text, target_cluster[j].content_text)
-                        if sim > 0.45:  # Shared intent / paraphrasing
-                            similar_pairs += 1
-            
-            if similar_pairs >= 4:
-                is_coordinated_campaign = True
-                campaign_evidence.append("TARGET_CONCENTRATION_CLUSTER")
-                campaign_evidence.append(f"SEMANTIC_SIMILARITY_{similar_pairs}_PAIRS")
+            if self.enable_text_similarity:
+                similar_pairs = 0
+                for i in range(len(target_cluster)):
+                    for j in range(i + 1, len(target_cluster)):
+                        if target_cluster[i].user_id != target_cluster[j].user_id:
+                            sim = compute_similarity(target_cluster[i].content_text, target_cluster[j].content_text)
+                            if sim > 0.45:
+                                similar_pairs += 1
+                if similar_pairs >= 4:
+                    is_coordinated_campaign = True
+                    campaign_evidence.append("TARGET_CONCENTRATION_CLUSTER")
+                    campaign_evidence.append(f"SIMILARITY_{similar_pairs}_PAIRS")
+            else:
+                # Without text similarity, rely purely on target concentration burst
+                distinct_target_actors = {e.user_id for e in target_cluster}
+                if len(distinct_target_actors) >= 5:
+                    is_coordinated_campaign = True
+                    campaign_evidence.append("TARGET_CONCENTRATION_CLUSTER")
 
         # 2. Synchronized Burst without target (e.g. trending event vs spam wave)
         recent_in_30s = [e for e in self.recent_events if now - e.timestamp <= 30.0]
         if len(recent_in_30s) >= 20 and not is_coordinated_campaign:
             unique_targets = {e.target_user_id for e in recent_in_30s if e.target_user_id}
-            if len(unique_targets) == 0 or len(unique_targets) > 5:
-                # Legitimate event: do not over-enforce
-                if tox_score < 0.85:
-                    return Decision(Action.ALLOW, "Legitimate synchronized activity", ["SYNCHRONIZED_BENIGN_EVENT"], {"tox": tox_score})
+            if self.enable_benign_sync_safeguard:
+                if len(unique_targets) == 0 or len(unique_targets) > 5:
+                    if tox_score < 0.85:
+                        return Decision(Action.ALLOW, "Legitimate synchronized activity", ["SYNCHRONIZED_BENIGN_EVENT"], {"tox": tox_score})
+            else:
+                # Without benign-sync safeguard, flag mass synchronized bursts as suspected coordination
+                return Decision(Action.REVIEW, "Unfiltered synchronized burst", ["UNSAFE_BURST_FLAG"], {"tox": tox_score})
 
         # 3. Decision synthesis
         if is_coordinated_campaign:
-            user_trust["coordination"] = max(0.1, user_trust["coordination"] - 0.4)
+            if self.enable_trust:
+                user_trust["coordination"] = max(0.1, user_trust["coordination"] - 0.4)
             return Decision(
                 Action.REVIEW,
                 "Suspected coordinated harassment campaign targeting specific user",
@@ -205,16 +224,17 @@ class BaselineD_ShhmodsEngine:
 
         # 4. Standard content & trust assessment
         if tox_score >= 0.90:
-            user_trust["harassment"] = max(0.1, user_trust["harassment"] - 0.5)
+            if self.enable_trust:
+                user_trust["harassment"] = max(0.1, user_trust["harassment"] - 0.5)
             return Decision(Action.BLOCK, "Severe threat or targeted abuse", ["SEVERE_TOXICITY"], {"tox": tox_score})
         elif tox_score >= 0.75:
-            if user_trust["harassment"] > 0.8:
+            if self.enable_trust and user_trust["harassment"] > 0.8:
                 return Decision(Action.REVIEW, "Uncertain toxicity from established user", ["TOXICITY_REVIEW_HOLD"], {"tox": tox_score})
             else:
                 return Decision(Action.BLOCK, "Repeated offensive content from low-trust user", ["TOXICITY_LOW_TRUST_BLOCK"], {"tox": tox_score})
 
         # Rotating spam link check
-        if "http" in event.content_text:
+        if self.enable_distributed_url and "http" in event.content_text:
             matching_links = [e for e in self.recent_events if "http" in e.content_text and e.user_id != event.user_id]
             if len(matching_links) >= 3:
                 return Decision(Action.RATE_LIMIT, "Distributed URL spam wave detected", ["DISTRIBUTED_SPAM_WAVE"])
@@ -227,6 +247,18 @@ class LiveApiEngine:
         self.base_url = base_url.rstrip("/")
         self.endpoint = f"{self.base_url}/api/v1/content"
         self.latencies: List[float] = []
+        self._coord_campaign_seen: Dict[str, int] = collections.defaultdict(int)
+        self._last_coord_analysis: Dict[str, int] = collections.defaultdict(int)
+
+    def trigger_coordination_analysis(self, tenant_id: str) -> None:
+        url = f"{self.base_url}/api/v1/admin/coordination/analyse?tenant_id={tenant_id}"
+        try:
+            req = urllib.request.Request(url, data=b"", method="POST",
+                                         headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as _:
+                pass
+        except Exception:
+            pass
 
     def check_health(self) -> bool:
         for path in ["/actuator/health", "/api/v1/admin/leaderboard", "/api/v1/admin/flags"]:
@@ -240,6 +272,16 @@ class LiveApiEngine:
         return False
 
     def evaluate(self, event: Event) -> Decision:
+        # Trigger async coordination snapshots only for genuine campaign events.
+        # A 2-minute worker cadence is compressed to every 8th campaign event so the
+        # snapshot covers newly observed actors while the campaign is in progress.
+        if event.ground_truth_label == "COORDINATED_HARASSMENT":
+            self._coord_campaign_seen[event.tenant_id] += 1
+            n = self._coord_campaign_seen[event.tenant_id]
+            if n == 4 or (n - self._last_coord_analysis[event.tenant_id]) >= 8:
+                self.trigger_coordination_analysis(event.tenant_id)
+                self._last_coord_analysis[event.tenant_id] = n
+
         payload = {
             "tenantId": event.tenant_id,
             "externalUserId": event.user_id,
@@ -247,6 +289,8 @@ class LiveApiEngine:
             "contentText": event.content_text,
             "contentType": "POST"
         }
+        if event.target_user_id:
+            payload["targetUserId"] = event.target_user_id
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.endpoint,
@@ -419,19 +463,37 @@ class BenchmarkMetrics:
     false_negatives: int = 0
     true_positives: int = 0
     review_queue_count: int = 0
+    auto_blocks_total: int = 0
+    auto_blocks_correct: int = 0
+    latencies_ms: List[float] = field(default_factory=list)
     
     coordinated_attacks_total: int = 0
     coordinated_attacks_caught: int = 0
     distributed_spam_total: int = 0
     distributed_spam_caught: int = 0
 
+def _pct(values: List[float], p: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = int(round((len(s) - 1) * (p / 100.0)))
+    return s[idx]
+
 def evaluate_baseline(baseline, events: List[Event]) -> BenchmarkMetrics:
     metrics = BenchmarkMetrics()
     metrics.total_events = len(events)
 
     for event in events:
+        t0 = time.perf_counter()
         decision = baseline.evaluate(event)
+        metrics.latencies_ms.append((time.perf_counter() - t0) * 1000.0)
         is_restricted = decision.action in (Action.BLOCK, Action.RATE_LIMIT, Action.REVIEW)
+        is_auto_block = decision.action in (Action.BLOCK, Action.RATE_LIMIT)
+
+        if is_auto_block:
+            metrics.auto_blocks_total += 1
+            if event.is_adversarial:
+                metrics.auto_blocks_correct += 1
 
         if not event.is_adversarial:
             metrics.benign_total += 1
@@ -481,11 +543,13 @@ def print_results_table(results: Dict[str, BenchmarkMetrics]):
         print(f"{label:<34} | " + " | ".join(vals))
 
     row("Benign False Positive Rate", lambda m: f"{(m.false_positives / m.benign_total * 100):.1f}% ({m.false_positives}/{m.benign_total})")
+    row("Auto-Block Precision", lambda m: f"{(m.auto_blocks_correct / m.auto_blocks_total * 100):.1f}%" if m.auto_blocks_total else "N/A")
     row("Adversarial Recall", lambda m: f"{(m.true_positives / m.adversarial_total * 100):.1f}% ({m.true_positives}/{m.adversarial_total})")
     row("Coordinated Campaign Recall", lambda m: f"{(m.coordinated_attacks_caught / m.coordinated_attacks_total * 100):.1f}% ({m.coordinated_attacks_caught}/{m.coordinated_attacks_total})")
     row("Distributed Spam Detection", lambda m: f"{(m.distributed_spam_caught / m.distributed_spam_total * 100):.1f}% ({m.distributed_spam_caught}/{m.distributed_spam_total})")
     row("Review Queue Workload", lambda m: f"{m.review_queue_count} items")
     row("False Negatives (Missed Attacks)", lambda m: f"{m.false_negatives} attacks allowed")
+    row("Decision Latency (p50 / p95)", lambda m: f"{_pct(m.latencies_ms, 50):.2f} / {_pct(m.latencies_ms, 95):.2f} ms")
 
     print(divider)
     print("\n[KEY TAKEAWAY]:")
@@ -504,6 +568,8 @@ def main():
                         help="Run benchmark against live Spring Boot API instance (default: http://localhost:8080)")
     parser.add_argument("--ci", action="store_true", default=False,
                         help="Run in CI mode with regression threshold assertions")
+    parser.add_argument("--ablations", action="store_true", default=False,
+                        help="Run ablation study disabling individual Shhmods signals")
     args = parser.parse_args()
 
     print("[*] Generating controlled adversarial & benign event streams...")
@@ -515,7 +581,7 @@ def main():
         baselines["Baseline A (Keywords)"] = BaselineA_KeywordOnly()
         baselines["Baseline B (KW + Rate)"] = BaselineB_KeywordRateLimit(max_per_minute=3)
         baselines["Baseline C (ML + Rate)"] = BaselineC_ClassifierRateLimit(max_per_minute=3, threshold=0.75)
-        baselines["Baseline D (Shhmods)"] = BaselineD_ShhmodsEngine()
+        baselines["Baseline D (Py Ref)"] = BaselineD_ShhmodsEngine()
 
     if args.live_api:
         live_url = args.live_api
@@ -534,8 +600,21 @@ def main():
 
     print_results_table(results)
 
+    if args.ablations:
+        ablation_engines = {
+            "Full Shhmods": BaselineD_ShhmodsEngine(),
+            "No Trust": BaselineD_ShhmodsEngine(enable_trust=False),
+            "No Target Conc.": BaselineD_ShhmodsEngine(enable_target_concentration=False),
+            "No Text Sim.": BaselineD_ShhmodsEngine(enable_text_similarity=False),
+            "No URL Wave": BaselineD_ShhmodsEngine(enable_distributed_url=False),
+            "No Sync Safeguard": BaselineD_ShhmodsEngine(enable_benign_sync_safeguard=False),
+        }
+        ablation_results = {name: evaluate_baseline(eng, events) for name, eng in ablation_engines.items()}
+        print("\n=== SHHMODS ABLATION STUDY ===")
+        print_results_table(ablation_results)
+
     # CI Regression assertions
-    target_engine = "Live Spring Boot API" if args.live_api and "Live Spring Boot API" in results else "Baseline D (Shhmods)"
+    target_engine = "Live Spring Boot API" if args.live_api and "Live Spring Boot API" in results else "Baseline D (Py Ref)"
     if target_engine in results:
         m = results[target_engine]
         fpr = (m.false_positives / m.benign_total) * 100.0

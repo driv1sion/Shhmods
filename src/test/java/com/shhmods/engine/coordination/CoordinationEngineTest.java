@@ -245,8 +245,14 @@ public class CoordinationEngineTest {
         // For tenant_a, burst query returns empty list
         when(jdbcTemplate.queryForList(contains("WITH recent_content"), eq("tenant_a"), anyInt()))
             .thenReturn(List.of());
+        // For tenant_a, targeted-burst query returns empty list
+        when(jdbcTemplate.queryForList(contains("target_external_user_id"), eq("tenant_a"), anyInt()))
+            .thenReturn(List.of());
         // For tenant_b, burst query returns empty list
         when(jdbcTemplate.queryForList(contains("WITH recent_content"), eq("tenant_b"), anyInt()))
+            .thenReturn(List.of());
+        // For tenant_b, targeted-burst query returns empty list
+        when(jdbcTemplate.queryForList(contains("target_external_user_id"), eq("tenant_b"), anyInt()))
             .thenReturn(List.of());
 
         assertDoesNotThrow(() -> engine.runAnalysis());

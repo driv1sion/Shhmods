@@ -298,7 +298,7 @@ CREATE TABLE coordination_incident (
 );
 CREATE INDEX idx_incident_tenant  ON coordination_incident(tenant_id, detected_at DESC);
 CREATE INDEX idx_incident_target  ON coordination_incident(target_user_id);
-CREATE INDEX idx_incident_expires ON coordination_incident(expires_at) WHERE expires_at > NOW();
+CREATE INDEX idx_incident_expires ON coordination_incident(expires_at);
 
 CREATE TABLE coordination_edge (
     edge_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),

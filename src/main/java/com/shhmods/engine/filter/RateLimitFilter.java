@@ -6,6 +6,7 @@ import io.github.bucket4j.Refill;
 import jakarta.servlet.*;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
@@ -18,10 +19,15 @@ import java.util.concurrent.ConcurrentHashMap;
 public class RateLimitFilter implements Filter {
 
     private final Map<String, Bucket> buckets = new ConcurrentHashMap<>();
+    private final int requestsPerMinute;
+
+    public RateLimitFilter(@Value("${shhmods.rate-limit.requests-per-minute:100}") int requestsPerMinute) {
+        this.requestsPerMinute = Math.max(1, requestsPerMinute);
+    }
 
     private Bucket createNewBucket() {
-        // Volumetric limit: 100 requests per minute per IP
-        Bandwidth limit = Bandwidth.classic(100, Refill.greedy(100, Duration.ofMinutes(1)));
+        // Volumetric limit: configurable requests per minute per IP (default 100)
+        Bandwidth limit = Bandwidth.classic(requestsPerMinute, Refill.greedy(requestsPerMinute, Duration.ofMinutes(1)));
         return Bucket.builder().addLimit(limit).build();
     }
 

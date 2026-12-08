@@ -10,12 +10,15 @@ import com.shhmods.engine.dto.ModerationDecision;
 import com.shhmods.engine.dto.TenantPolicyDto;
 import com.shhmods.engine.trust.TrustCalculatorService;
 import com.shhmods.engine.trust.UserTrustProfile;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 @Service
@@ -27,6 +30,7 @@ public class DecisionEngine {
     private final TrustCalculatorService trustCalculatorService;
     private final CoordinationEngine coordinationEngine;
 
+    @Autowired
     public DecisionEngine(JdbcTemplate jdbcTemplate,
                           ObjectMapper objectMapper,
                           TextNormalizationService normalizer,
@@ -92,17 +96,14 @@ public class DecisionEngine {
     }
 
     public DecisionResult evaluate(ContentRequest request, Long userId, String contentHash, com.shhmods.engine.ml.ToxicityResult toxicity) {
+        return evaluate(request, userId, contentHash, () -> toxicity);
+    }
+
+    public DecisionResult evaluate(ContentRequest request, Long userId, String contentHash,
+                                   Supplier<com.shhmods.engine.ml.ToxicityResult> toxicitySupplier) {
         Map<String, Object> signals = new HashMap<>();
-        boolean isToxic = toxicity != null && toxicity.isToxic();
-        signals.put("onnx_toxic", isToxic);
         signals.put("model_version", "toxic-bert-v1.0");
         signals.put("tokenizer_version", "bert-base-uncased");
-        if (toxicity != null) {
-            signals.put("onnx_toxicity_score", toxicity.toxicityScore());
-            signals.put("onnx_categories", toxicity.categoryScores());
-            signals.put("onnx_flagged_categories", toxicity.flaggedCategories());
-            signals.put("onnx_inference_time_ms", toxicity.inferenceTimeMs());
-        }
 
         // 1. Multidimensional Behavioral Trust & Uncertainty
         UserTrustProfile profile = trustCalculatorService.getProfile(userId, request.getTenantId());
@@ -111,9 +112,7 @@ public class DecisionEngine {
         double spamTrust = profile.getSpam().getScore() * 100.0;
         double coordTrust = profile.getCoordination().getScore() * 100.0;
         double harassTrust = profile.getHarassment().getScore() * 100.0;
-        signals.put("spam_trust", spamTrust);
-        signals.put("coord_trust", coordTrust);
-        signals.put("harassment_trust", harassTrust);
+        List<String> triggeredRules = new ArrayList<>();
 
         Double accountAgeDays = 0.0;
         try {
@@ -133,12 +132,14 @@ public class DecisionEngine {
 
         if (isLowTrust) {
             if (!canBypass("TRUST_SCORE", policies, spamTrust, accountAgeDays)) {
-                return new DecisionResult(ModerationDecision.BLOCK, "User behavioral trust score too low", signals, 1, "");
+                triggeredRules.add("TRUST_LOW_BLOCK");
+                signals.put("onnx_skipped", true);
+                return buildResult(ModerationDecision.BLOCK, "User behavioral trust score too low",
+                    signals, "", triggeredRules, "Behavioral trust below 0.25 with confidence > 0.45");
             }
         }
 
         String normalizedText = normalizer.normalize(request.getContentText());
-        signals.put("normalized_text", normalizedText);
         signals.put("normalized_length", normalizedText.length());
 
         String burstSql = "SELECT COUNT(*) FROM content WHERE user_id = ? AND created_at > NOW() - INTERVAL '1 minute'";
@@ -153,59 +154,30 @@ public class DecisionEngine {
             int effectiveLimit = spamTrust < 50.0 ? Math.max(1, burstLimit / 2) : burstLimit;
             if (burstCount >= effectiveLimit) {
                 if (!canBypass("BURST_RATE", policies, spamTrust, accountAgeDays)) {
-                    return new DecisionResult(ModerationDecision.THROTTLE, "Burst rate limit exceeded", signals, 1, normalizedText);
+                    triggeredRules.add("BURST_RATE_LIMIT");
+                    signals.put("onnx_skipped", true);
+                    return buildResult(ModerationDecision.THROTTLE, "Burst rate limit exceeded",
+                        signals, normalizedText, triggeredRules, "1-minute velocity exceeded effective burst limit");
                 }
             }
         }
 
-        String dupSql = "SELECT COUNT(*) FROM content WHERE content_hash = ? AND created_at > NOW() - INTERVAL '24 hours'";
-        Integer dupCount = jdbcTemplate.queryForObject(dupSql, Integer.class, contentHash);
+        String dupSql = "SELECT COUNT(*) FROM content WHERE user_id = ? AND content_hash = ? AND created_at > NOW() - INTERVAL '24 hours'";
+        Integer dupCount = jdbcTemplate.queryForObject(dupSql, Integer.class, userId, contentHash);
         dupCount = (dupCount == null) ? 0 : dupCount;
         signals.put("duplicate_24h_count", dupCount);
 
         if (dupCount > 0) {
             if (!canBypass("DUPLICATE_CONTENT", policies, spamTrust, accountAgeDays)) {
-                return new DecisionResult(ModerationDecision.BLOCK, "Duplicate content detected", signals, 1, normalizedText)
+                triggeredRules.add("DUPLICATE_CONTENT");
+                signals.put("onnx_skipped", true);
+                return buildResult(ModerationDecision.BLOCK, "Duplicate content detected",
+                    signals, normalizedText, triggeredRules, "Exact normalized content hash seen within 24h")
                     .withTrustPenalty("SPAM", 10.0, 0.000001);
             }
         }
 
-        // Multi-signal coordination risk (async pre-computed)
-        CoordinationScore coordScore = coordinationEngine.getScore(userId, request.getTenantId());
-        signals.put("coord_risk_score",        coordScore.getRiskScore());
-        signals.put("coord_in_cluster",         coordScore.isInActiveCluster());
-        signals.put("coord_freshness_seconds",  coordScore.getFreshnessSeconds());
-        signals.put("coord_snapshot_version",   coordScore.getSnapshotVersion());
-        signals.put("coord_is_fallback",         coordScore.isDefaultFallback());
-        if (coordScore.getActiveIncidentId() != null) {
-            signals.put("coord_incident_id",    coordScore.getActiveIncidentId());
-            signals.put("coord_risk_label",     coordScore.getRiskLabel());
-        }
-
-        // Coordination risk derived from in-memory pre-computed graph snapshot and trust standing
-        signals.put("coordination_hash_cluster", 0);
-
-        boolean hasCoordinationRisk = coordScore.isElevatedRisk()
-            || profile.hasCoordinationRisk();
-
-        if (hasCoordinationRisk) {
-            if (!canBypass("COORDINATION", policies, spamTrust, accountAgeDays)) {
-                @SuppressWarnings("unchecked")
-                List<String> flagged = (List<String>) signals.get("onnx_flagged_categories");
-                boolean isSevere = isToxic && flagged != null && (flagged.contains("threat") || flagged.contains("severe_toxic"));
-                if (isSevere) {
-                    return new DecisionResult(ModerationDecision.ESCALATE,
-                        "Coordinated severe threat campaign: " + coordScore.getRiskLabel(), signals, 1, normalizedText)
-                        .withTrustPenalty("HARASSMENT", 30.0, 0.0000005);
-                }
-                String coordReason = coordScore.isInActiveCluster()
-                    ? "Multi-signal coordination detected: " + coordScore.getRiskLabel()
-                    : "Coordinated posting behavior detected";
-                return new DecisionResult(ModerationDecision.REVIEW, coordReason, signals, 1, normalizedText)
-                    .withTrustPenalty("COORDINATION", 25.0, 0.0000005);
-            }
-        }
-
+        // Banned keyword / fuzzy trigram check (cheap SQL before ONNX)
         String matchSql = """
             SELECT EXISTS (
                 SELECT 1 FROM banned_word 
@@ -227,7 +199,10 @@ public class DecisionEngine {
         signals.put("banned_word_match", isMatch);
         if (Boolean.TRUE.equals(isMatch)) {
             if (!canBypass("BANNED_WORD", policies, spamTrust, accountAgeDays)) {
-                return new DecisionResult(ModerationDecision.REVIEW, "Banned keyword or fuzzy match detected", signals, 1, normalizedText)
+                triggeredRules.add("BANNED_WORD_MATCH");
+                signals.put("onnx_skipped", true);
+                return buildResult(ModerationDecision.REVIEW, "Banned keyword or fuzzy match detected",
+                    signals, normalizedText, triggeredRules, "Matched active tenant or global banned-word rule")
                     .withTrustPenalty("HARASSMENT", 15.0, 0.000001);
             }
         }
@@ -237,9 +212,105 @@ public class DecisionEngine {
             signals.put("contains_url", true);
             if (!profile.canBypassUrlReview()) {
                 if (!canBypass("URL_FILTER", policies, spamTrust, accountAgeDays)) {
-                    return new DecisionResult(ModerationDecision.REVIEW, "Suspicious URL from unverified or low-trust user", signals, 1, normalizedText)
+                    triggeredRules.add("URL_PRIVILEGE_GATE");
+                    signals.put("onnx_skipped", true);
+                    return buildResult(ModerationDecision.REVIEW, "Suspicious URL from unverified or low-trust user",
+                        signals, normalizedText, triggeredRules, "External URL requires sustained positive interactions (alpha >= 8)")
                         .withTrustPenalty("SPAM", 5.0, 0.000002);
                 }
+            }
+        }
+
+        // Live target concentration: targetUserId lets the synchronous path detect a
+        // brigade against a specific user before the async worker's next snapshot.
+        // This catches one-shot brigade accounts that never appear in a prior actor sample.
+        boolean liveTargetConcentration = false;
+        int targetDistinctActors = 0;
+        String targetExternalUserId = request.getTargetUserId();
+        if (targetExternalUserId != null && !targetExternalUserId.isBlank()) {
+            try {
+                String targetSql = """
+                    SELECT COUNT(DISTINCT user_id) FROM content
+                    WHERE tenant_id = ?
+                      AND target_external_user_id = ?
+                      AND created_at > NOW() - INTERVAL '10 minutes'
+                      AND user_id <> ?
+                    """;
+                Integer cnt = jdbcTemplate.queryForObject(targetSql, Integer.class,
+                    request.getTenantId(), targetExternalUserId, userId);
+                targetDistinctActors = cnt == null ? 0 : cnt;
+            } catch (Exception e) {
+                // Fail open: a target-concentration lookup outage must not block legitimate traffic.
+                targetDistinctActors = 0;
+            }
+            signals.put("target_distinct_actors_10m", targetDistinctActors);
+            liveTargetConcentration = targetDistinctActors >= 3;
+            signals.put("target_concentration_live", liveTargetConcentration);
+        }
+
+        // Multi-signal coordination risk (async pre-computed)
+        CoordinationScore coordScore = coordinationEngine.getScore(userId, request.getTenantId());
+        signals.put("coord_risk_score",        coordScore.getRiskScore());
+        signals.put("coord_in_cluster",         coordScore.isInActiveCluster());
+        signals.put("coord_freshness_seconds",  coordScore.getFreshnessSeconds());
+        signals.put("coord_snapshot_version",   coordScore.getSnapshotVersion());
+        signals.put("coord_is_fallback",         coordScore.isDefaultFallback());
+        signals.put("coord_is_fresh",            coordScore.isFresh());
+        if (!coordScore.isFresh() && !coordScore.isDefaultFallback()) {
+            signals.put("coord_stale_fallback", true);
+        }
+        if (coordScore.getActiveIncidentId() != null) {
+            signals.put("coord_incident_id",    coordScore.getActiveIncidentId());
+            signals.put("coord_risk_label",     coordScore.getRiskLabel());
+        }
+        signals.put("coordination_hash_cluster", 0);
+
+        // Evaluate ONNX classifier only after cheap deterministic rules have passed
+        com.shhmods.engine.ml.ToxicityResult toxicity = toxicitySupplier != null ? toxicitySupplier.get() : null;
+        boolean isToxic = toxicity != null && toxicity.isToxic();
+        signals.put("onnx_toxic", isToxic);
+        if (toxicity != null) {
+            signals.put("onnx_toxicity_score", toxicity.toxicityScore());
+            signals.put("onnx_categories", toxicity.categoryScores());
+            signals.put("onnx_flagged_categories", toxicity.flaggedCategories());
+            signals.put("onnx_inference_time_ms", toxicity.inferenceTimeMs());
+        }
+
+        boolean hasCoordinationRisk = coordScore.isElevatedRisk()
+            || profile.hasCoordinationRisk()
+            || liveTargetConcentration;
+
+        if (hasCoordinationRisk) {
+            if (!canBypass("COORDINATION", policies, spamTrust, accountAgeDays)) {
+                @SuppressWarnings("unchecked")
+                List<String> flagged = (List<String>) signals.get("onnx_flagged_categories");
+                boolean isSevere = isToxic && flagged != null && (flagged.contains("threat") || flagged.contains("severe_toxic"));
+                String riskLabel = coordScore.getRiskLabel() != null
+                    ? coordScore.getRiskLabel() : "TARGETED_BRIGADE";
+                if (isSevere) {
+                    triggeredRules.add("COORDINATION_SEVERE_ESCALATE");
+                    return buildResult(ModerationDecision.ESCALATE,
+                        "Coordinated severe threat campaign: " + riskLabel,
+                        signals, normalizedText, triggeredRules, "Active fresh coordination cluster + severe ONNX threat")
+                        .withTrustPenalty("HARASSMENT", 30.0, 0.0000005);
+                }
+                String coordReason;
+                String confidenceReason;
+                if (liveTargetConcentration && !coordScore.isInActiveCluster()) {
+                    triggeredRules.add("LIVE_TARGET_CONCENTRATION");
+                    coordReason = "Live target concentration: " + targetDistinctActors
+                        + " distinct accounts targeting the same user within 10 minutes";
+                    confidenceReason = "Synchronous targetUserId concentration threshold (>= 3 actors / 10 min)";
+                } else {
+                    triggeredRules.add("COORDINATION_REVIEW");
+                    coordReason = coordScore.isInActiveCluster()
+                        ? "Multi-signal coordination detected: " + riskLabel
+                        : "Coordinated posting behavior detected";
+                    confidenceReason = "Coordination risk elevated within freshness window";
+                }
+                return buildResult(ModerationDecision.REVIEW, coordReason,
+                    signals, normalizedText, triggeredRules, confidenceReason)
+                    .withTrustPenalty("COORDINATION", 25.0, 0.0000005);
             }
         }
 
@@ -260,35 +331,48 @@ public class DecisionEngine {
                 // Model abstention: scores in [0.50, 0.80) route to human review instead of hard block
                 // If classifier probability is in ambiguous band [0.50, 0.80) and not severe threat:
                 // Engine abstains from automated BLOCK and routes to least-restrictive REVIEW
+                String confidenceReason;
                 if (toxicityScore < 0.80 && !isSevere) {
                     signals.put("model_abstained", true);
-                    signals.put("abstention_reason", "Classifier probability in ambiguous band [0.50, 0.80); routed to human review");
+                    confidenceReason = "Classifier probability in ambiguous band [0.50, 0.80); routed to human review";
+                    signals.put("abstention_reason", confidenceReason);
+                    triggeredRules.add("ONNX_ABSTENTION_REVIEW");
                     decision = ModerationDecision.REVIEW;
                     penalty = 5.0;
                 } else if (isSevere) {
                     if (coordScore.isElevatedRisk()) {
+                        triggeredRules.add("ONNX_SEVERE_COORD_ESCALATE");
+                        confidenceReason = "Severe ONNX category with fresh coordination cluster";
                         decision = ModerationDecision.ESCALATE;
                         penalty = 30.0;
                     } else {
+                        triggeredRules.add("ONNX_SEVERE_BLOCK");
+                        confidenceReason = "Severe ONNX category (threat / severe_toxic) above threshold";
                         decision = ModerationDecision.BLOCK;
                         penalty = 25.0;
                     }
                 } else if (profile.isEstablishedPositiveContributor()) {
                     // Established contributors involved in heated arguments receive REVIEW
+                    triggeredRules.add("ONNX_CONTRIBUTOR_REVIEW");
+                    confidenceReason = "Definite toxicity mitigated to REVIEW for established contributor";
                     decision = ModerationDecision.REVIEW;
                     penalty = 5.0;
                 } else if (profile.getHarassment().getScore() < 0.50) {
                     // Repeat harasser with low standing
+                    triggeredRules.add("ONNX_REPEAT_HARASSER_BLOCK");
+                    confidenceReason = "Definite toxicity from user with depleted harassment trust (< 0.50)";
                     decision = ModerationDecision.BLOCK;
                     penalty = 20.0;
                 } else {
                     // Soft-hidden with user appeal prompt for ordinary users
                     signals.put("appeal_prompt_eligible", true);
+                    triggeredRules.add("ONNX_TEMPORARY_HIDE");
+                    confidenceReason = "Definite toxicity (>= 0.80) soft-hidden with appeal eligibility";
                     decision = ModerationDecision.TEMPORARY_HIDE;
                     penalty = 10.0;
                 }
 
-                return new DecisionResult(decision, reason, signals, 1, normalizedText)
+                return buildResult(decision, reason, signals, normalizedText, triggeredRules, confidenceReason)
                     .withTrustPenalty("HARASSMENT", penalty, 0.000001);
             }
         }
@@ -296,14 +380,31 @@ public class DecisionEngine {
         // Provisional monitoring for brand new accounts with high uncertainty
         if (accountAgeDays < 1.0 && profile.getSpam().getConfidence() < 0.35) {
             signals.put("monitoring_recommended", true);
-            return new DecisionResult(ModerationDecision.ALLOW_WITH_MONITORING,
-                "Passed checks (provisional new user monitoring)", signals, 1, normalizedText)
+            triggeredRules.add("PROVISIONAL_NEW_USER_MONITOR");
+            return buildResult(ModerationDecision.ALLOW_WITH_MONITORING,
+                "Passed checks (provisional new user monitoring)", signals, normalizedText, triggeredRules,
+                "New account (< 1 day) with low evidence confidence (< 0.35)")
                 .withPositiveObservation(1.0);
         }
 
         // Reward clean, legitimate participation to build sustained trust
-        return new DecisionResult(ModerationDecision.ALLOW, "Passed all checks", signals, 1, normalizedText)
+        triggeredRules.add("CLEAN_ALLOW");
+        return buildResult(ModerationDecision.ALLOW, "Passed all checks", signals, normalizedText, triggeredRules,
+            "No policy, toxicity, or coordination triggers")
             .withPositiveObservation(1.0);
+    }
+
+    private DecisionResult buildResult(ModerationDecision decision, String reason, Map<String, Object> signals,
+                                       String normalizedText, List<String> triggeredRules, String confidenceReason) {
+        DecisionResult result = new DecisionResult(decision, reason, signals, 1, normalizedText, triggeredRules, confidenceReason);
+        signals.put("policy_version", 1);
+        signals.put("triggered_rules", triggeredRules);
+        signals.put("reversible", result.isReversible());
+        signals.put("appeal_eligible", result.isAppealEligible());
+        if (confidenceReason != null) {
+            signals.put("confidence_reason", confidenceReason);
+        }
+        return result;
     }
 }
 

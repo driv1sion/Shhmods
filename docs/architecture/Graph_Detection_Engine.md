@@ -22,7 +22,7 @@ Shhmods decouples graph intelligence into a scheduled background worker (`Coordi
 [ Asynchronous Worker ] ───> [ CoordinationEngine ]
  (Runs every 2 mins)             ├── 1. Temporal Burst Analysis (60s window)
                                  ├── 2. Target Concentration Evaluator
-                                 ├── 3. Pairwise Trigram Semantic Similarity
+                                 ├── 3. Pairwise Character-Trigram Similarity
                                  └── 4. Account Creation Cohort Detector
 ```
 
@@ -36,7 +36,7 @@ Rather than relying purely on identical content hashes, candidate coordination e
 |---|---|---|---|
 | **Temporal Burst** | 0.30 | Surge of distinct accounts acting within a tight window | $\min\left(\frac{N_{\text{actors}}}{20}, 1.0\right)$ within 60s window |
 | **Target Concentration** | 0.35 | Convergence on a single victim account or resource | $\frac{\max \text{flags targeting account } v}{\sum \text{burst actors}}$ |
-| **Semantic Similarity** | 0.20 | Paraphrased intent across burst messages | Pairwise character-trigram Jaccard: $\frac{\|T_A \cap T_B\|}{\|T_A \cup T_B\|}$ |
+| **Character-Trigram Similarity** | 0.20 | Paraphrased intent across burst messages | Pairwise character-trigram Jaccard: $\frac{\|T_A \cap T_B\|}{\|T_A \cup T_B\|}$ |
 | **Cohort Overlap** | 0.15 | Fraction of accounts created in same 24h cohort | Fraction of actors with $\|t_{\text{created}, i} - t_{\text{created}, j}\| < 86,400\text{s}$ |
 
 ### Composite Incident Risk Score
@@ -93,6 +93,14 @@ The engine flags bursts with high actor counts but low target concentration as `
 ## 5. Analytical Freshness & Graceful Fallback
 
 The synchronous `DecisionEngine` queries pre-computed coordination scores via `CoordinationEngine.getScore(userId, tenantId)`:
-- Returns `freshnessSeconds` and `snapshotVersion`.
-- If the background worker fails or is lagging, it yields a safe default (`isDefaultFallback = true`, `riskScore = 0.0`)—erring on the side of user access rather than blocking legitimate traffic.
+- Returns `freshnessSeconds`, `isFresh()` (`freshnessSeconds < 600`), and `snapshotVersion`.
+- `CoordinationScore.isElevatedRisk()` requires `isFresh() == true`. If the background worker is delayed past 10 minutes or unavailable, it yields a safe fallback (`isElevatedRisk() = false`), erring on the side of user access rather than blocking legitimate traffic on stale data.
+
+### Synchronous Target Concentration
+
+Async incidents only contain the actors observed at snapshot time, so a one-shot brigade account that never posts again can otherwise evade a snapshot. When an incoming request carries `targetUserId`, `DecisionEngine` also runs a cheap indexed `COUNT(DISTINCT user_id)` over `content` for the same `(tenant_id, target_external_user_id)` within the last 10 minutes:
+
+- `>= 3` distinct prior actors → the current message is routed to `REVIEW` with `LIVE_TARGET_CONCENTRATION`, even before the next worker cycle.
+- The check is fail-open: any lookup error leaves the request to the normal content/trust path.
+- This lifts live campaign recall from `0.0%` (snapshot-only one-shot actors) to `91.4%` in the controlled adversarial workload while keeping benign FPR at `0.0%`. See [docs/benchmarks.md](../benchmarks.md).
 

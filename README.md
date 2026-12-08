@@ -1,8 +1,8 @@
-# Shhmods: Adaptive & Explainable Content Moderation Engine
+# Shhmods: Explainable, Policy-Replayable Content Moderation Engine
 
-Shhmods is a self-hosted content moderation decision engine. It pairs local multi-label transformer classification with multi-signal coordination detection, multidimensional behavioral trust decay, and an append-only decision ledger.
+Shhmods is a self-hosted content moderation decision engine designed to **reduce false positives during benign synchronized activity while detecting coordinated abuse**, with reversible enforcement and measurable policy tradeoffs.
 
-The engine evaluates content against deterministic policy rules, applies tiered enforcement actions, and provides human appeal workflows and counterfactual policy simulation.
+It pairs local multi-label ONNX transformer inference with behavioral trust gating, asynchronous multi-signal coordination analysis, and a strictly append-only decision ledger.
 
 ---
 
@@ -27,7 +27,7 @@ Traditional content moderation pipelines frequently face three operational probl
   - `TEMPORARY_HIDE`: Soft-hidden with an immediate user appeal prompt.
   - `BLOCK`: Hard rejection for severe threats or repeat offenders with depleted standing.
   - `ESCALATE`: Priority routing for coordinated severe threat campaigns.
-- **Explainable, auditable, and reversible:** Every decision records an immutable snapshot of all active signals at evaluation time into a SHA-256 chained ledger. Erroneous decisions can be reversed through an appeals workflow that restores content visibility and neutralizes trust penalties via compensating events.
+- **Explainable, auditable, and reversible:** Every decision records an immutable snapshot of all active signals (excluding raw text for GDPR redaction) into a SHA-256 chained, strictly append-only ledger. Erroneous decisions can be reversed through an appeals workflow that restores content visibility, neutralizes trust penalties via compensating events, and appends an `APPEAL_OVERTURNED` ledger event.
 
 ---
 
@@ -77,7 +77,7 @@ flowchart TD
         subgraph AnalysisPipeline [Multi-Signal Analysis Pipeline]
             Engine --> Burst[1. Temporal Burst Analysis: 60s Window]
             Engine --> Target[2. Target Concentration Evaluator]
-            Engine --> Trigram[3. Pairwise Trigram Semantic Jaccard]
+            Engine --> Trigram[3. Pairwise Character-Trigram Jaccard]
             Engine --> Cohort[4. Account Creation Cohort Detector]
         end
 
@@ -96,11 +96,11 @@ flowchart TD
 
 ## Core Subsystems
 
-### 1. Multidimensional Behavioral Trust with Bayesian Uncertainty
-- **Compartmentalized Standing:** Tracks user standing independently across three dimensions: `SPAM`, `HARASSMENT`, and `COORDINATION`.
-- **Beta-Binomial Confidence Model:** User trust is modeled using positive evidence ($\alpha$) and decayed penalties ($\beta$):
+### 1. Multidimensional Behavioral Trust with Evidence-Volume Uncertainty Gating
+- **Compartmentalized Standing:** Tracks user standing independently across three dimensions: `SPAM`, `HARASSMENT`, and `COORDINATION` on a unified `[0.0, 1.0]` scale.
+- **Evidence-Volume Uncertainty Gating:** User trust is modeled using positive evidence ($\alpha$) and decayed penalties ($\beta$):
   $$\text{Score} = \frac{\alpha}{\alpha + \beta}, \quad \text{Confidence} = 1 - \frac{1}{\sqrt{\alpha + \beta + 1}}$$
-  New accounts begin with high uncertainty ($\text{confidence} < 0.35$), allowing policies to distinguish low-information users from confirmed repeat offenders.
+  Here `confidence` is an evidence-volume saturation heuristic (not a calibrated posterior probability). New accounts begin with low evidence ($\text{confidence} < 0.35$), allowing policies to distinguish low-information users from confirmed repeat offenders.
 - **Asymmetric Decay & Privilege Gating:** Infraction penalties decay exponentially over time ($W(t) = \beta \cdot e^{-\lambda \Delta t}$). However, restoring sensitive privileges (e.g., posting external links without human review) requires demonstrating sustained legitimate activity ($\alpha \ge 8$), preventing abusive accounts from recovering privileges simply by idling.
 
 ### 2. Multi-Signal Coordination Detection
@@ -108,8 +108,10 @@ flowchart TD
 - **Four-Signal Fusion:** Rather than relying exclusively on identical payload hashes, candidate bursts evaluate:
   1. *Temporal Burst ($w = 0.30$):* Surge of $\ge 3$ distinct accounts acting within a 60-second window.
   2. *Target Concentration ($w = 0.35$):* Convergence of burst actors targeting the same user.
-  3. *Semantic Similarity ($w = 0.20$):* Pairwise character-trigram Jaccard similarity across burst texts ($\text{sim} > 0.60$).
+  3. *Character-Trigram Similarity ($w = 0.20$):* Pairwise character-trigram Jaccard similarity across burst texts ($\text{sim} > 0.60$).
   4. *Cohort Overlap ($w = 0.15$):* Fraction of accounts registered within the same 24-hour cohort window.
+- **Freshness Guarantee & Stale Fallback:** Synchronous evaluation checks `coord_is_fresh` (`freshnessSeconds < 600`). If the 2-minute worker is delayed past 10 minutes (`coord_stale_fallback: true`) or unavailable (`coord_is_fallback: true`), `CoordinationScore.isElevatedRisk()` returns `false`, failing open to preserve user access.
+- **Synchronous Target Concentration:** When a request includes `targetUserId`, the decision path counts distinct accounts that targeted the same external user within the last 10 minutes. Three or more prior actors routes the current message to `REVIEW` (`LIVE_TARGET_CONCENTRATION`) before the next async snapshot, closing the one-shot brigade gap that an actor-sample snapshot alone cannot cover.
 - **Time-Decayed Pairwise Graph Edges:** Relationships between coordinated actor pairs decay exponentially in the `coordination_edge` table:
   $$W_{ij}(t) = \sum_{k} s_k \cdot e^{-\lambda (t - t_k)}, \quad \lambda = 0.000002 \text{ (halves in } \approx 96 \text{ hours)}$$
 - **False-Positive Safeguards:** Legitimate synchronized events (such as live sporting moments or breaking announcements) feature high actor counts but low target concentration ($\text{targetConcentration} < 0.30$). The engine marks these as false-positive candidates rather than applying coordinated swarm sanctions.
@@ -125,7 +127,7 @@ flowchart TD
   - Content visibility is restored (`is_visible = true`).
   - Active content flags are resolved (`status = 'RESOLVED'`).
   - A compensating reversal is applied to the user's trust profile and original infraction records are marked `is_contested = true`.
-  - The immutable ledger status is updated non-destructively to `OVERTURNED_ON_APPEAL`.
+  - A new `APPEAL_OVERTURNED` event is appended to the strictly append-only `moderation_event` ledger (no historical rows are mutated).
 
 ### 5. Local Multi-Label Transformer Classification
 - **In-Process Inference:** Powered by **Microsoft ONNX Runtime** in Java with a quantized transformer (`unitary/toxic-bert`, ~106 MB) and pure-Java WordPiece tokenization (30,522 vocabulary tokens).
@@ -161,11 +163,11 @@ Idempotency-Key: req_msg_98412491
   "reason": "Suspicious URL from unverified or low-trust user",
   "signals": {
     "account_age_days": 1.2,
-    "spam_trust": 45.0,
     "coord_risk_score": 0.68,
     "coord_in_cluster": false,
     "coord_freshness_seconds": 2,
     "coord_snapshot_version": 420,
+    "coord_is_fresh": true,
     "coord_is_fallback": false,
     "onnx_toxic": false,
     "onnx_toxicity_score": 0.041,
@@ -173,8 +175,16 @@ Idempotency-Key: req_msg_98412491
     "model_version": "toxic-bert-v1.0",
     "tokenizer_version": "bert-base-uncased",
     "trust_spam_score": 0.45,
-    "trust_spam_confidence": 0.52
+    "trust_spam_confidence": 0.52,
+    "triggered_rules": ["URL_PRIVILEGE_GATE"],
+    "reversible": true,
+    "appeal_eligible": false
   },
+  "policyVersion": 1,
+  "triggeredRules": ["URL_PRIVILEGE_GATE"],
+  "reversible": true,
+  "appealEligible": false,
+  "confidenceReason": "External URL requires sustained positive interactions (alpha >= 8)",
   "eventId": "3c842b58-e4b5-4b09-bc0b-6c4f0b65f12a",
   "cached": false,
   "timestamp": "2026-11-23T05:50:12.345Z"
@@ -213,7 +223,31 @@ Shhmods includes a benchmark harness to compare moderation architectures against
 - **Legitimate Synchronized Event:** Benign burst from 80 users commenting simultaneously on live events (evaluates false positive resistance).
 - **Isolated Violations:** Single toxic comments from distinct accounts (evaluates classifier precision and least-restrictive enforcement).
 - **Distributed Rotating Spam:** Multiple accounts alternating spam links to stay under per-account velocity caps (evaluates link cluster detection).
-- **Paraphrased Swarm Attack:** Coordinated harassment with non-identical text targeting a specific user (evaluates target concentration and trigram semantic similarity).
+- **Paraphrased Swarm Attack:** Coordinated harassment with non-identical text targeting a specific user (evaluates target concentration and character-trigram similarity).
+
+### Measured Results
+
+All figures below were captured on **2026-12-08** against a live Spring Boot process (ONNX Runtime 1.17.1 CPU, PostgreSQL 15) on a 10-core Apple-silicon host with 16 GB RAM. The per-IP rate limiter was raised to `1,000,000 req/min` for load generation, every request used a unique user, and 20 warm-up requests preceded each run.
+
+**Hot-path optimization A/B** (`scripts/latency_benchmark.py --live-api http://localhost:8080 --warmup 20`):
+
+| Concurrency | p50 before → after | p95 before → after | Throughput before → after |
+|:---:|:---:|:---:|:---:|
+| `c = 1` | `133.51 → 35.76 ms` (3.7x) | `153.82 → 37.82 ms` | `7.4 → 30.5 req/s` (4.1x) |
+| `c = 10` | `802.52 → 117.50 ms` (6.8x) | `897.13 → 167.24 ms` | `12.3 → 88.9 req/s` (7.2x) |
+| `c = 50` | `3839.18 → 604.23 ms` (6.4x) | `4159.62 → 842.98 ms` | `12.9 → 88.6 req/s` (6.9x) |
+| `c = 100` | `6973.57 → 1121.90 ms` (6.2x) | `7643.42 → 1592.02 ms` | `14.1 → 98.3 req/s` (7.0x) |
+
+Single-request ONNX inference p50 fell from `120.00 ms` to `22.00 ms` (5.5x). Roughly one fifth of requests (URL spam from new accounts) now short-circuit before inference entirely.
+
+**Live adversarial evaluation** (180-event controlled workload, `scripts/benchmark.py --live-api http://localhost:8080 --ablations`):
+
+- **Benign False Positive Rate:** `0.0%` (`0/100`), vs `81.0%` (`81/100`) when the benign-synchronized-event safeguard is ablated.
+- **Coordinated Campaign Recall:** `91.4%` (`32/35`), vs `0.0%` for keyword, rate-limit, and standalone classifier baselines (and `0.0%` when target concentration is ablated).
+- **Distributed Spam Detection:** `100.0%` (`30/30`).
+- **Adversarial Recall:** `96.2%` (`77/80`); **Auto-Block Precision:** `100.0%`.
+- **End-to-end decision latency:** `p50 = 21.38 ms`, `p95 = 30.59 ms`, `0.0%` errors.
+- See [docs/benchmarks.md](docs/benchmarks.md) for the full before/after matrices, ablations, and caveats.
 
 ### Running Benchmarks
 Run the adversarial comparison suite:
@@ -228,9 +262,9 @@ python3 scripts/benchmark.py --ci
 ./gradlew benchmark
 ```
 
-Run against a live Spring Boot instance:
+Run against a live Spring Boot instance (add `--ablations` for the signal ablation study):
 ```bash
-python3 scripts/benchmark.py --live-api http://localhost:8080
+python3 scripts/benchmark.py --live-api http://localhost:8080 --ablations
 ```
 
 Run the concurrency and latency benchmark:
@@ -239,6 +273,8 @@ python3 scripts/latency_benchmark.py --quick
 # or via Gradle:
 ./gradlew latencyBenchmark
 ```
+
+> **Load-test note:** raise `shhmods.rate-limit.requests-per-minute` (e.g. to `1000000`) when benchmarking, otherwise the global per-IP limiter returns fast `429`s after 100 requests/minute and the reported latency measures the limiter rather than the engine.
 
 ---
 

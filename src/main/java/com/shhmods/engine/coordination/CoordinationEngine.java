@@ -186,6 +186,23 @@ public class CoordinationEngine {
         logger.info("CoordinationEngine: analysis complete — {} incident(s) recorded", totalIncidents);
     }
 
+    /**
+     * Runs the coordination analysis for a single tenant on demand.
+     *
+     * <p>Unlike {@link #runAnalysis()}, this does not require the tenant to be
+     * present in {@code tenant_config}. Used by the admin refresh endpoint and by
+     * live adversarial benchmarks that provision isolated tenants.</p>
+     *
+     * @param tenantId tenant scope to analyse
+     */
+    public void runAnalysisForTenant(String tenantId) {
+        logger.info("CoordinationEngine: starting single-tenant analysis for {}", tenantId);
+        int incidents = analyseForTenant(tenantId);
+        updateSnapshotMeta(tenantId, incidents);
+        lastAnalysisEpoch.set(System.currentTimeMillis());
+        logger.info("CoordinationEngine: analysis complete for {} — {} incident(s) recorded", tenantId, incidents);
+    }
+
     // ══════════════════════════════════════════════════════════════════════════════
     // PRIVATE: Signal computation
     // ══════════════════════════════════════════════════════════════════════════════
@@ -234,7 +251,101 @@ public class CoordinationEngine {
                 logger.warn("CoordinationEngine: burst window evaluation failed", e);
             }
         }
+
+        // ── Step 2: Targeted-burst evaluation (isolates brigading actors from benign traffic) ──
+        String targetedSql = """
+            SELECT target_external_user_id,
+                   COUNT(DISTINCT user_id) AS distinct_actors,
+                   array_agg(DISTINCT user_id ORDER BY user_id) AS actor_ids,
+                   array_agg(content_text ORDER BY created_at) AS texts
+            FROM content
+            WHERE tenant_id = ?
+              AND target_external_user_id IS NOT NULL
+              AND created_at > NOW() - INTERVAL '10 minutes'
+            GROUP BY target_external_user_id
+            HAVING COUNT(DISTINCT user_id) >= ?
+            ORDER BY distinct_actors DESC
+            LIMIT 10
+            """;
+        try {
+            List<Map<String, Object>> targetedClusters = jdbcTemplate.queryForList(targetedSql, tenantId, MIN_BURST_ACTORS);
+            for (Map<String, Object> cluster : targetedClusters) {
+                incidentsCreated += evaluateTargetedCluster(tenantId, cluster);
+            }
+        } catch (DataAccessException e) {
+            logger.warn("CoordinationEngine: targeted cluster query failed for tenant {}: {}", tenantId, e.getMessage());
+        }
+
         return incidentsCreated;
+    }
+
+    private int evaluateTargetedCluster(String tenantId, Map<String, Object> cluster) {
+        int distinctActors = ((Number) cluster.get("distinct_actors")).intValue();
+        List<Long> actorIds = extractLongArray(cluster.get("actor_ids"));
+        if (actorIds.isEmpty()) return 0;
+        List<String> texts = extractStringArray(cluster.get("texts"));
+
+        double temporalSignal = Math.min(distinctActors / 20.0, 1.0);
+        double targetConcentration = 1.0;
+        double maxSemanticSimilarity = computeMaxSemanticSimilarity(texts);
+        double cohortOverlapRatio = computeCohortOverlapRatio(actorIds);
+
+        double compositeScore = (W_TEMPORAL * temporalSignal)
+                              + (W_TARGET   * targetConcentration)
+                              + (W_SEMANTIC * maxSemanticSimilarity)
+                              + (W_COHORT   * cohortOverlapRatio);
+
+        if (compositeScore < INCIDENT_THRESHOLD) {
+            return 0;
+        }
+
+        String riskLabel = inferRiskLabel(targetConcentration, maxSemanticSimilarity, cohortOverlapRatio);
+        String recommendedAction = compositeScore >= 0.85 ? "RATE_LIMIT_CLUSTER" : "QUEUE_REVIEW";
+        List<Long> actorSample = actorIds.size() > 100 ? actorIds.subList(0, 100) : actorIds;
+        String actorSampleJson;
+        try {
+            actorSampleJson = objectMapper.writeValueAsString(actorSample);
+        } catch (JsonProcessingException e) {
+            actorSampleJson = "[]";
+        }
+
+        jdbcTemplate.update("""
+            INSERT INTO coordination_incident
+              (tenant_id, burst_window_seconds, distinct_actors, target_user_id,
+               target_concentration, max_semantic_similarity, cohort_overlap_ratio,
+               inferred_risk_label, composite_score, recommended_action,
+               actor_sample, is_false_positive_candidate)
+            VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?::jsonb, FALSE)
+            """,
+            tenantId, BURST_WINDOW_SECONDS, distinctActors,
+            round4(targetConcentration), round4(maxSemanticSimilarity), round4(cohortOverlapRatio),
+            riskLabel, round4(compositeScore), recommendedAction, actorSampleJson);
+
+        updateEdgeWeights(tenantId, actorIds, temporalSignal, maxSemanticSimilarity,
+            targetConcentration, cohortOverlapRatio);
+        return 1;
+    }
+
+    private List<Long> extractLongArray(Object rawArray) {
+        List<Long> list = new ArrayList<>();
+        try {
+            if (rawArray instanceof java.sql.Array sqlArray) {
+                Object[] arr = (Object[]) sqlArray.getArray();
+                for (Object o : arr) list.add(((Number) o).longValue());
+            }
+        } catch (Exception ignored) {}
+        return list;
+    }
+
+    private List<String> extractStringArray(Object rawArray) {
+        List<String> list = new ArrayList<>();
+        try {
+            if (rawArray instanceof java.sql.Array sqlArray) {
+                Object[] arr = (Object[]) sqlArray.getArray();
+                for (Object o : arr) if (o != null) list.add(o.toString());
+            }
+        } catch (Exception ignored) {}
+        return list;
     }
 
     @SuppressWarnings("unchecked")
@@ -345,7 +456,24 @@ public class CoordinationEngine {
     private double computeTargetConcentration(String tenantId, List<Long> actorIds) {
         if (actorIds.isEmpty()) return 0.0;
         try {
-            // Count flags raised by burst actors against any single target within the window
+            // 1. Check explicit target_external_user_id convergence across recent content
+            String contentTargetSql = """
+                SELECT MAX(cnt) AS max_convergence
+                FROM (
+                    SELECT target_external_user_id, COUNT(DISTINCT user_id) AS cnt
+                    FROM content
+                    WHERE tenant_id = ?
+                      AND target_external_user_id IS NOT NULL
+                      AND created_at > NOW() - INTERVAL '5 minutes'
+                    GROUP BY target_external_user_id
+                ) t
+                """;
+            Integer targetConvergence = jdbcTemplate.queryForObject(contentTargetSql, Integer.class, tenantId);
+            if (targetConvergence != null && targetConvergence > 0) {
+                return Math.min(targetConvergence.doubleValue() / actorIds.size(), 1.0);
+            }
+
+            // 2. Fallback: Count flags raised by burst actors against any single target within the window
             String sql = """
                 WITH burst_flags AS (
                     SELECT cf.content_id, c.user_id AS target_id, c.user_id AS poster

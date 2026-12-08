@@ -116,10 +116,10 @@ When an administrator resolves an appeal (`POST /api/v1/admin/appeals/{id}/resol
   - `moderation_event.lifecycle_status` is updated to `'UPHELD_ON_APPEAL'`.
   - `appeal.status` is set to `'REJECTED'`.
 
-### 4. Preserving the Tamper-Evident Ledger
-The `moderation_event` table is protected by a cryptographic hash chain and the PL/pgSQL trigger `prevent_ledger_tampering()`. Migration `V7` cleanly updates the trigger to allow non-destructive updates **only** to `lifecycle_status` and `appeal_id`, guaranteeing that:
-- Historical decision hashes (`prev_event_hash`, `event_hash`) cannot be forged or altered.
-- Original decisions, content hashes, and signal snapshots remain immutable.
+### 4. Preserving the Strictly Append-Only Ledger
+The `moderation_event` table is protected by a cryptographic hash chain and the PL/pgSQL trigger `prevent_ledger_tampering()` (migration `V2`). All `UPDATE` and `DELETE` operations on `moderation_event` are forbidden:
+- Appeal submissions and resolutions (`APPEAL_SUBMITTED`, `APPEAL_OVERTURNED`, `APPEAL_UPHELD`) are recorded as **new compensating ledger events** linked via `parent_event_id` and `appeal_id`.
+- Raw text is stored only in `content` (and redacted in-place for GDPR requests), while `moderation_event` stores `content_id`, `content_hash`, and non-PII signal snapshots.
 
 ---
 

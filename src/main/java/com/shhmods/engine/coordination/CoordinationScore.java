@@ -94,9 +94,9 @@ public class CoordinationScore {
         return !isDefaultFallback && freshnessSeconds >= 0 && freshnessSeconds < 600;
     }
 
-    /** Whether the risk is elevated enough to warrant synchronous enforcement. */
+    /** Whether the risk is elevated enough (and fresh enough) to warrant synchronous enforcement. */
     public boolean isElevatedRisk() {
-        return riskScore >= 0.65 && inActiveCluster && !isDefaultFallback;
+        return riskScore >= 0.65 && inActiveCluster && !isDefaultFallback && isFresh();
     }
 
     private static double clamp(double v) {

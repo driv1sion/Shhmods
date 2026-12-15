@@ -37,58 +37,58 @@ Shhmods decouples latency-critical synchronous decision evaluation from asynchro
 
 ```mermaid
 flowchart TD
-    Client[Client / Webhook / Platform] -->|POST /api/v1/content with Idempotency-Key| API[Content Controller]
+    Client["Client / Webhook / Platform"] -->|POST /api/v1/content with Idempotency-Key| API["Content Controller"]
 
-    subgraph SynchronousPath [Synchronous Decision Pipeline]
-        API --> IdempotencyCheck{Idempotency Record?}
-        IdempotencyCheck -->|Hit| CachedResp[Return Cached Response]
-        IdempotencyCheck -->|Miss| FastRules[Text Normalization & Fast Rules]
+    subgraph SynchronousPath["Synchronous Decision Pipeline"]
+        API --> IdempotencyCheck{"Idempotency Record?"}
+        IdempotencyCheck -->|Hit| CachedResp["Return Cached Response"]
+        IdempotencyCheck -->|Miss| FastRules["Text Normalization & Fast Rules"]
 
-        FastRules --> ONNX[Local ONNX Transformer Classifier]
-        FastRules --> ReadState[Read User Trust Profile & Recent Burst Count]
-        FastRules --> ReadCoord[Read Pre-computed Coordination Score]
+        FastRules --> ONNX["Local ONNX Transformer Classifier"]
+        FastRules --> ReadState["Read User Trust Profile & Recent Burst Count"]
+        FastRules --> ReadCoord["Read Pre-computed Coordination Score"]
 
-        ONNX --> Evaluator[Deterministic Decision Engine]
+        ONNX --> Evaluator["Deterministic Decision Engine"]
         ReadState --> Evaluator
         ReadCoord --> Evaluator
 
-        Evaluator --> Action[Moderation Decision & Explanation]
-        Action --> DBTx[PostgreSQL Transaction]
+        Evaluator --> Action["Moderation Decision & Explanation"]
+        Action --> DBTx["PostgreSQL Transaction"]
 
-        subgraph DBTransaction [Atomic Database Commit]
-            DBTx --> SaveContent[Content Store]
-            DBTx --> Ledger[Immutable Ledger with SHA-256 Chaining]
-            DBTx --> TrustUpdate[Update User Trust & Record Trust Event]
-            DBTx --> Outbox[Insert Outbox Event]
-            DBTx --> FlagQueue[Content Flag Queue if Flagged]
-            DBTx --> IdempotencyWrite[Save Idempotency Record]
+        subgraph DBTransaction["Atomic Database Commit"]
+            DBTx --> SaveContent["Content Store"]
+            DBTx --> Ledger["Immutable Ledger with SHA-256 Chaining"]
+            DBTx --> TrustUpdate["Update User Trust & Record Trust Event"]
+            DBTx --> Outbox["Insert Outbox Event"]
+            DBTx --> FlagQueue["Content Flag Queue if Flagged"]
+            DBTx --> IdempotencyWrite["Save Idempotency Record"]
         end
     end
 
-    Action --> APIResponse[HTTP Moderation Response]
+    Action --> APIResponse["HTTP Moderation Response"]
 
-    subgraph AsynchronousPath [Asynchronous Background Pipeline]
-        Schedule[Scheduled Worker: Every 2 Minutes] --> Worker[Coordination Worker]
-        Worker --> Engine[Coordination Engine]
+    subgraph AsynchronousPath["Asynchronous Background Pipeline"]
+        Schedule["Scheduled Worker: Every 2 Minutes"] --> Worker["Coordination Worker"]
+        Worker --> Engine["Coordination Engine"]
 
         SaveContent --> Engine
         FlagQueue --> Engine
 
-        subgraph AnalysisPipeline [Multi-Signal Analysis Pipeline]
-            Engine --> Burst[1. Temporal Burst Analysis: 60s Window]
-            Engine --> Target[2. Target Concentration Evaluator]
-            Engine --> Trigram[3. Pairwise Character-Trigram Jaccard]
-            Engine --> Cohort[4. Account Creation Cohort Detector]
+        subgraph AnalysisPipeline["Multi-Signal Analysis Pipeline"]
+            Engine --> Burst["1. Temporal Burst Analysis: 60s Window"]
+            Engine --> Target["2. Target Concentration Evaluator"]
+            Engine --> Trigram["3. Pairwise Character-Trigram Jaccard"]
+            Engine --> Cohort["4. Account Creation Cohort Detector"]
         end
 
-        AnalysisPipeline --> Incidents[(coordination_incident)]
-        AnalysisPipeline --> Edges[(coordination_edge: Exponential Decay)]
-        AnalysisPipeline --> SnapshotMeta[(coordination_snapshot_meta)]
+        AnalysisPipeline --> Incidents[("coordination_incident")]
+        AnalysisPipeline --> Edges[("coordination_edge: Exponential Decay")]
+        AnalysisPipeline --> SnapshotMeta[("coordination_snapshot_meta")]
 
         SnapshotMeta -.-> ReadCoord
         Incidents -.-> ReadCoord
 
-        Outbox --> OutboxProc[Outbox Event Table]
+        Outbox --> OutboxProc["Outbox Event Table"]
     end
 ```
 

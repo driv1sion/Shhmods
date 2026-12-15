@@ -15,7 +15,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '21'
           distribution: 'temurin'
@@ -26,8 +26,11 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Grant Execute Permission to Gradle Wrapper
-        run: chmod +x gradlew
+      - name: Grant Execute Permission to Scripts
+        run: chmod +x gradlew scripts/download_models.sh
+
+      - name: Download ONNX Model Assets
+        run: ./scripts/download_models.sh
 
       - name: Execute Full Unit & Integration Test Suite
         run: ./gradlew test --no-daemon
